@@ -36,6 +36,7 @@ Sentry.init({
   tracesSampleRate: 1.0,
   environment: process.env.SENTRY_ENVIRONMENT || "development",
   release: "sibling-review@0.1.0",
+  debug: Boolean(process.env.SENTRY_DEBUG),
 });
 
 mkdirSync(opt.out, { recursive: true });
