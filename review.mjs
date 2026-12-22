@@ -12,7 +12,7 @@ import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { parseArgs } from "node:util";
-import { codexArgs, claudeArgs, redact, resultText, seriousFindings, spanAttributes } from "./lib/engine.mjs";
+import { codexArgs, claudeArgs, redact, redactArgs, resultText, seriousFindings, spanAttributes } from "./lib/engine.mjs";
 
 const { values: opt } = parseArgs({
   options: {
@@ -67,6 +67,8 @@ const red = (s) => redact(typeof s === "string" ? s : String(s ?? ""), PRIVACY);
 // Redact the complete text first, then clip, so a clip never cuts a secret's end marker.
 const clip = (s, n = 4000) => (s && s.length > n ? s.slice(0, n) + `\n[clipped ${s.length - n} chars]` : s || "");
 const safe = (s, n) => clip(red(s), n);
+// Tool arguments: each value is redacted before JSON escaping, then clipped.
+const safeArgs = (args, n) => clip(redactArgs(args, PRIVACY), n);
 
 Sentry.init({
   dsn: process.env.SENTRY_DSN,
@@ -175,7 +177,7 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
                 "gen_ai.tool.type": "function",
                 "gen_ai.provider.name": "openai",
                 "gen_ai.agent.name": passName,
-                "gen_ai.tool.call.arguments": safe(JSON.stringify({ command: item.command }), 2000),
+                "gen_ai.tool.call.arguments": safeArgs({ command: item.command }, 2000),
                 ...runAttrs(),
               },
             }),
@@ -322,7 +324,7 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
                 "gen_ai.provider.name": "anthropic",
                 "gen_ai.agent.name": passName,
                 "gen_ai.tool.call.id": red(block.id),
-                "gen_ai.tool.call.arguments": safe(JSON.stringify(block.input ?? {}), 2000),
+                "gen_ai.tool.call.arguments": safeArgs(block.input ?? {}, 2000),
                 ...runAttrs(),
               },
             }),
