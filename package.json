@@ -4,7 +4,8 @@
   "description": "Code reviewer that searches for sibling bugs after each finding, traced in Sentry",
   "scripts": {
     "review": "node --env-file=.env review.mjs",
-    "check": "node --check review.mjs"
+    "check": "node --check review.mjs",
+    "test": "node --test \"test/**/*.test.mjs\""
   },
   "license": "ISC",
   "type": "module",
