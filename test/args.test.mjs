@@ -73,9 +73,13 @@ test("R2: claudeArgs loads no MCP servers (--strict-mcp-config)", () => {
   assert.ok(firstPass().includes("--strict-mcp-config"));
 });
 
-test("R2: claudeArgs allows Read, Grep and Glob", () => {
-  const allowed = toolEntries(flagValues(firstPass(), "--allowedTools") ?? []);
-  for (const name of ["Read", "Grep", "Glob"]) assert.ok(allowed.includes(name), `allowedTools lacks ${name}: ${allowed.join(" | ")}`);
+// R12.6 change request: Read, Grep and Glob are scoped to the target, never bare.
+test("R2: claudeArgs allows Read, Grep and Glob inside the target (R12.6: scoped, not bare)", () => {
+  const allowed = toolEntries(flagValues(claudeArgs({ target: "/home/dev/project", model: "claude-test-model" }), "--allowedTools") ?? []);
+  for (const name of ["Read", "Grep", "Glob"]) {
+    assert.ok(allowed.includes(`${name}(//home/dev/project/**)`), `allowedTools lacks ${name}(//home/dev/project/**): ${allowed.join(" | ")}`);
+    assert.ok(!allowed.includes(name), `allowedTools has a bare ${name}: ${allowed.join(" | ")}`);
+  }
 });
 
 const READ_ONLY_TOOLS = new Set(["Read", "Grep", "Glob", "LS"]);
@@ -87,6 +91,8 @@ test("R2: claudeArgs allowedTools holds only read/search tools and read-only Bas
   assert.ok(allowed.length > 0, "no --allowedTools values");
   for (const entry of allowed) {
     if (READ_ONLY_TOOLS.has(entry)) continue;
+    // R12.6 change request: path-scoped Read/Grep/Glob rules are read-only too.
+    if (/^(Read|Grep|Glob)\(\/\/[^()]*\)$/.test(entry)) continue;
     const m = /^Bash\((.+)\)$/.exec(entry);
     assert.ok(m, `not a read-only tool or Bash(...) pattern: ${entry}`);
     const words = m[1].replace(/[:*]+$/, "").trim().split(/\s+/);
