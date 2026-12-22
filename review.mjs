@@ -12,7 +12,7 @@ import { parseArgs } from "node:util";
 
 const { values: opt } = parseArgs({
   options: {
-    arm: { type: "string" }, // plain | sibling
+    arm: { type: "string" }, // plain | oneprompt | sibling; only sibling runs pass 2
     run: { type: "string" },
     target: { type: "string" }, // checkout to review (cwd for Codex)
     brief: { type: "string" }, // pass-1 prompt file
