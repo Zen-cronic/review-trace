@@ -25,6 +25,7 @@ const { values: opt } = parseArgs({
     model: { type: "string" }, // default depends on the engine
     effort: { type: "string", default: "high" }, // Codex only
     "read-dir": { type: "string", multiple: true }, // extra read-only folder for Claude; repeatable
+    "read-file": { type: "string", multiple: true }, // extra read-only file for Claude; repeatable
   },
 });
 for (const k of ["arm", "run", "target", "brief", "out"]) {
@@ -60,6 +61,24 @@ for (const d of opt["read-dir"] || []) {
     process.exit(2);
   }
   if (!READ_DIRS.includes(real)) READ_DIRS.push(real);
+}
+// Extra read-only files (--read-file), the same way: resolved real paths,
+// duplicates collapsed. Each must be an existing regular file, else the run
+// stops here. Claude gets a Read rule for exactly that file; Codex ignores it.
+const READ_FILES = [];
+for (const f of opt["read-file"] || []) {
+  let real;
+  try {
+    real = realpathSync(f);
+  } catch (e) {
+    console.error(`--read-file path cannot be found (${e.code || "error"}); stopping before any reviewer starts`);
+    process.exit(2);
+  }
+  if (!statSync(real).isFile()) {
+    console.error("--read-file path is not a regular file; stopping before any reviewer starts");
+    process.exit(2);
+  }
+  if (!READ_FILES.includes(real)) READ_FILES.push(real);
 }
 const CODEX = process.env.CODEX_BIN || "codex";
 const CLAUDE = process.env.CLAUDE_BIN || "claude";
@@ -641,7 +660,7 @@ async function agentSpan(passName, prompt, fn) {
 function runPass({ parent, passName, prompt, resumeId, n }) {
   const files = { logFile: join(OUT, `pass${n}.jsonl`), reportFile: join(OUT, `pass${n}.md`) };
   if (ENGINE === "claude") {
-    return claudePass({ parent, passName, prompt, args: claudeArgs({ target: TARGET_REAL, model: MODEL, resumeId, readDirs: READ_DIRS }), ...files });
+    return claudePass({ parent, passName, prompt, args: claudeArgs({ target: TARGET_REAL, model: MODEL, resumeId, readDirs: READ_DIRS, readFiles: READ_FILES }), ...files });
   }
   return codexPass({
     parent,
