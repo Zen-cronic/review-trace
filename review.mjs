@@ -326,6 +326,27 @@ function stopChild(child) {
   child.kill("SIGTERM");
 }
 
+// After an event-log failure the pass has failed whatever else happens, so
+// once the reviewer has exited (on its own, by SIGTERM or by SIGKILL) the pass
+// settles shortly after, without waiting for 'close': a process the reviewer
+// started may still hold its stdout or stderr open. Our ends of those pipes
+// are destroyed. A pass whose log is fine still waits for 'close', so no
+// output is lost. Returns the check to run when the log fails.
+const SETTLE_AFTER_EXIT_MS = 300;
+function settleFailedAfterExit(child, log, done) {
+  let timer = null;
+  const check = () => {
+    if (timer || !log.error || child.pid === undefined || childRunning(child)) return;
+    timer = setTimeout(() => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      done(child.exitCode);
+    }, SETTLE_AFTER_EXIT_MS);
+  };
+  child.once("exit", check);
+  return check;
+}
+
 // Event lines from a reviewer's stdout. A CR at the end of one chunk and its
 // LF at the start of a later one, however late, make one line break.
 const eventLines = (stdout) => createInterface({ input: stdout, crlfDelay: Infinity });
@@ -369,7 +390,11 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
     }
     const { child } = started;
     log.source = child.stdout;
-    log.onError = () => stopChild(child);
+    let settleIfExited = () => {};
+    log.onError = () => {
+      stopChild(child);
+      settleIfExited();
+    };
     const tools = new Map();
     let chat = null;
     let threadId = null;
@@ -462,6 +487,7 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
       if (child.pid === undefined) done(null);
     });
     child.on("close", (code) => done(code));
+    settleIfExited = settleFailedAfterExit(child, log, done);
     function done(code) {
       if (settled) return;
       settled = true;
@@ -527,7 +553,11 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
     }
     const { child } = started;
     log.source = child.stdout;
-    log.onError = () => stopChild(child);
+    let settleIfExited = () => {};
+    log.onError = () => {
+      stopChild(child);
+      settleIfExited();
+    };
     child.stdin.on("error", () => {});
     child.stdin.end(prompt);
 
@@ -685,6 +715,7 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
       if (child.pid === undefined) done(null);
     });
     child.on("close", (code) => done(code));
+    settleIfExited = settleFailedAfterExit(child, log, done);
     function done(code) {
       if (settled) return;
       settled = true;
