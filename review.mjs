@@ -166,15 +166,26 @@ const safeArgs = (args, n) => clip(redactArgs(args, PRIVACY), n);
 // on; an empty, unreadable, oversized or non-regular lock counts as held.
 // Every removal, stale or on exit, happens under a short guard file and only
 // after the lock is checked again, so a run never removes another run's lock.
+// A guard left by a run killed during a removal is never cleared here: a
+// stale lock next to it stops the run with exit 3 and a note to remove the
+// guard by hand.
 mkdirSync(OUT, { recursive: true });
 const LOCK = join(OUT, "review.lock");
 let lock = null;
+let guardBusy = null;
 try {
   lock = acquireLock(OUT, {
     onStale: (pid) => console.error(`removed a stale review.lock left by process ${pid}, which is no longer running`),
+    onGuardBusy: (guard) => (guardBusy = guard),
   });
 } catch (e) {
   console.error(`cannot lock the --out folder (${e.code || "error"}); stopping before any reviewer starts`);
+  process.exit(3);
+}
+if (!lock && guardBusy) {
+  console.error(
+    `cannot remove the stale ${LOCK}: review.lock.guard (${guardBusy}) stayed in place, left by a run stopped during a lock removal; stopping before any reviewer starts. If no run is using this --out folder, remove review.lock.guard by hand.`,
+  );
   process.exit(3);
 }
 if (!lock) {
