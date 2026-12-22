@@ -271,8 +271,12 @@ function openEventLog(logFile, label) {
   const stream = createWriteStream(null, { fd });
   const events = createEventLog(stream);
   const log = { error: null, source: null, stopped: false };
+  // On a failed write the reviewer's output is resumed (lines are no longer
+  // written, so nothing piles up) and the pass stops the reviewer.
   const failed = (e) => {
-    if (!log.error) log.error = `${label} event log write failed (${e?.code || "error"})`;
+    if (log.error) return;
+    log.error = `${label} event log write failed (${e?.code || "error"})`;
+    log.source?.resume();
     log.onError?.();
   };
   stream.on("error", failed);
@@ -282,7 +286,7 @@ function openEventLog(logFile, label) {
   // One event line, without its newline.
   log.write = (line) => {
     if (log.error) return;
-    if (!events.write(line) && log.source) log.source.pause();
+    if (!events.write(line) && log.source && !log.error) log.source.pause();
   };
   log.end = (cb) => {
     log.stopped = true;
@@ -297,6 +301,18 @@ function openEventLog(logFile, label) {
   };
   log.abandon = () => stream.destroy();
   return log;
+}
+
+// Stops a reviewer whose pass has failed: SIGTERM now, SIGKILL if it is
+// still running 5 s later, so a reviewer that ignores SIGTERM can't hold the
+// pass open.
+function stopChild(child) {
+  if (!childRunning(child)) return;
+  const timer = setTimeout(() => {
+    if (childRunning(child)) child.kill("SIGKILL");
+  }, 5000);
+  child.once("exit", () => clearTimeout(timer));
+  child.kill("SIGTERM");
 }
 
 // Starts a reviewer. A spawn that throws (an argument list too long, a NUL
@@ -338,7 +354,7 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
     }
     const { child } = started;
     log.source = child.stdout;
-    log.onError = () => child.kill("SIGTERM");
+    log.onError = () => stopChild(child);
     const tools = new Map();
     let chat = null;
     let threadId = null;
@@ -496,7 +512,7 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
     }
     const { child } = started;
     log.source = child.stdout;
-    log.onError = () => child.kill("SIGTERM");
+    log.onError = () => stopChild(child);
     child.stdin.on("error", () => {});
     child.stdin.end(prompt);
 
