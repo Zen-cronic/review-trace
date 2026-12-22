@@ -7,12 +7,12 @@
 // is put on a span.
 import * as Sentry from "@sentry/node";
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, createWriteStream } from "node:fs";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { parseArgs } from "node:util";
-import { codexArgs, claudeArgs, parseClaude, redact, seriousFindings, spanAttributes } from "./lib/engine.mjs";
+import { codexArgs, claudeArgs, redact, resultText, seriousFindings, spanAttributes } from "./lib/engine.mjs";
 
 const { values: opt } = parseArgs({
   options: {
@@ -41,24 +41,32 @@ const AGENT = "sibling-review";
 const SIBLING_PROMPT = `Now search for siblings. For each P0 or P1 finding in your report: name the weakness in general terms, then search the whole change and the code it touches for every other place with the same weakness, or with the same harm by another route. Check each one, and report each real one as its own finding with its own line. Then print your complete final report again in the same output format, keeping your earlier findings, with a "siblings" line added to each P0 and P1 finding that lists the places you checked and what you found.`;
 
 // Redaction: the home folder, the username and the private terms file, if any.
+// An absent terms file is fine. A terms file that exists but cannot be read
+// stops the run here, before any reviewer starts or anything is sent.
 function loadPrivateTerms() {
   const file = join(homedir(), ".config", "agent-harness", "private-terms.txt");
   if (!existsSync(file)) return [];
-  try {
-    return readFileSync(file, "utf8")
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith("#"));
-  } catch {
-    return [];
-  }
+  return readFileSync(file, "utf8")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#"));
+}
+let terms;
+try {
+  terms = loadPrivateTerms();
+} catch (e) {
+  console.error(`cannot read ~/.config/agent-harness/private-terms.txt (${e.code || "read error"}); stopping before any reviewer starts`);
+  process.exit(2);
 }
 let osUser = "";
 try {
   osUser = userInfo().username;
 } catch {}
-const PRIVACY = { home: homedir(), user: osUser, terms: loadPrivateTerms() };
+const PRIVACY = { home: homedir(), user: osUser, terms };
 const red = (s) => redact(typeof s === "string" ? s : String(s ?? ""), PRIVACY);
+// Redact the complete text first, then clip, so a clip never cuts a secret's end marker.
+const clip = (s, n = 4000) => (s && s.length > n ? s.slice(0, n) + `\n[clipped ${s.length - n} chars]` : s || "");
+const safe = (s, n) => clip(red(s), n);
 
 Sentry.init({
   dsn: process.env.SENTRY_DSN,
@@ -70,21 +78,26 @@ Sentry.init({
 
 mkdirSync(opt.out, { recursive: true });
 
-const text = (role, content) => JSON.stringify([{ role, parts: [{ type: "text", content: red(content) }] }]);
-const clip = (s, n = 4000) => (s && s.length > n ? s.slice(0, n) + `\n[clipped ${s.length - n} chars]` : s || "");
+const text = (role, content, n) => JSON.stringify([{ role, parts: [{ type: "text", content: safe(content, n) }] }]);
+
+// Caller-supplied values that go on spans are redacted too.
+const ARM = red(opt.arm);
+const RUN = red(opt.run);
+const MODEL_ON_SPAN = red(MODEL);
+const PROVIDER = ENGINE === "claude" ? "anthropic" : "openai";
 
 // One conversation id per run, set on every span (R5, R10). Spans still open
 // when the id first arrives get it then.
 let conversationId = null;
 const liveSpans = new Set();
-const runAttrs = () => spanAttributes({ arm: opt.arm, run: opt.run, engine: ENGINE, conversationId });
+const runAttrs = () => spanAttributes({ arm: ARM, run: RUN, engine: ENGINE, conversationId });
 const track = (span) => {
   liveSpans.add(span);
   return span;
 };
-const finish = (span) => {
+const finish = (span, endTime) => {
   liveSpans.delete(span);
-  span.end();
+  span.end(endTime);
 };
 function learnConversation(id) {
   if (!id || conversationId) return;
@@ -99,7 +112,7 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
       cwd: opt.target,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const log = [];
+    const log = createWriteStream(logFile);
     const tools = new Map();
     let chat = null;
     let threadId = null;
@@ -112,15 +125,15 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
       chat = track(
         Sentry.startInactiveSpan({
           op: "gen_ai.chat",
-          name: `chat ${MODEL}`,
+          name: `chat ${MODEL_ON_SPAN}`,
           parentSpan: parent,
           attributes: {
             "gen_ai.operation.name": "chat",
             "gen_ai.provider.name": "openai",
-            "gen_ai.request.model": MODEL,
-            "gen_ai.response.model": MODEL,
+            "gen_ai.request.model": MODEL_ON_SPAN,
+            "gen_ai.response.model": MODEL_ON_SPAN,
             "gen_ai.agent.name": passName,
-            "gen_ai.request.reasoning.level": opt.effort,
+            "gen_ai.request.reasoning.level": red(opt.effort),
             ...runAttrs(),
           },
         }),
@@ -136,7 +149,7 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
     openChat();
     const rl = createInterface({ input: child.stdout });
     rl.on("line", (line) => {
-      log.push(line);
+      log.write(line + "\n");
       let ev;
       try {
         ev = JSON.parse(line);
@@ -160,8 +173,9 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
                 "gen_ai.operation.name": "execute_tool",
                 "gen_ai.tool.name": "shell",
                 "gen_ai.tool.type": "function",
+                "gen_ai.provider.name": "openai",
                 "gen_ai.agent.name": passName,
-                "gen_ai.tool.call.arguments": red(JSON.stringify({ command: item.command })),
+                "gen_ai.tool.call.arguments": safe(JSON.stringify({ command: item.command }), 2000),
                 ...runAttrs(),
               },
             }),
@@ -170,7 +184,7 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
         } else if (ev.type === "item.completed") {
           const span = tools.get(item.id);
           if (span) {
-            span.setAttribute("gen_ai.tool.call.result", red(clip(item.aggregated_output, 2000)));
+            span.setAttribute("gen_ai.tool.call.result", safe(item.aggregated_output, 2000));
             span.setAttribute("tool.exit_code", item.exit_code ?? -1);
             if (item.exit_code) span.setStatus({ code: 2, message: `exit ${item.exit_code}` });
             finish(span);
@@ -197,36 +211,17 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
       }
       closeChat();
       for (const s of tools.values()) finish(s);
-      writeFileSync(logFile, log.join("\n") + "\n");
       let report = "";
       try {
         report = readFileSync(reportFile, "utf8");
       } catch {}
-      resolve({ code, threadId, usage: lastUsage, toolCount, report, costUsd: null, isError: false });
+      // A pass succeeds only with exit 0 and a report.
+      let error = null;
+      if (code !== 0) error = `codex exit ${code}`;
+      else if (!report.trim()) error = "codex wrote no report";
+      log.end(() => resolve({ code, threadId, usage: lastUsage, toolCount, report, costUsd: null, error }));
     });
   });
-}
-
-// A smaller copy of a Claude event line for live parsing: tool output is
-// clipped and the duplicate tool_use_result field dropped. The log file keeps
-// the raw line.
-function compactClaudeLine(line) {
-  let ev;
-  try {
-    ev = JSON.parse(line);
-  } catch {
-    return line;
-  }
-  if (ev?.type !== "user") return line;
-  delete ev.tool_use_result;
-  for (const b of Array.isArray(ev.message?.content) ? ev.message.content : []) {
-    if (b?.type !== "tool_result") continue;
-    if (typeof b.content === "string") b.content = clip(b.content, 4000);
-    else if (Array.isArray(b.content)) {
-      for (const c of b.content) if (c?.type === "text" && typeof c.text === "string") c.text = clip(c.text, 4000);
-    }
-  }
-  return JSON.stringify(ev);
 }
 
 // Claude usage per response: input counts cache reads and writes too, like Codex.
@@ -240,127 +235,178 @@ const setClaudeUsage = (span, u) => {
   span.setAttribute("gen_ai.usage.output_tokens", u.output);
   span.setAttribute("gen_ai.usage.total_tokens", input + u.output);
 };
+const USAGE_KEYS = { input: "input_tokens", cacheRead: "cache_read_input_tokens", cacheWrite: "cache_creation_input_tokens", output: "output_tokens" };
+const claudeUsage = (u) => {
+  const out = {};
+  for (const [k, field] of Object.entries(USAGE_KEYS)) out[k] = Number(u?.[field]) || 0;
+  return out;
+};
 
-// Run one Claude Code pass and build spans live from the events so far.
+// Run one Claude Code pass. Each event line is handled once as it arrives;
+// the full raw stream goes to the log file only.
 function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
   return new Promise((resolve, reject) => {
     const child = spawn(CLAUDE, args, { cwd: opt.target, stdio: ["pipe", "pipe", "pipe"] });
     child.stdin.on("error", () => {});
     child.stdin.end(prompt);
 
-    const raw = [];
-    const lines = [];
-    const spans = new Map(); // step key -> span
-    const ended = new Set();
-    let chat = null;
+    const log = createWriteStream(logFile);
+    const chats = new Map(); // message id -> { span, usage, lastAt }
+    const tools = new Map(); // tool_use id -> span, until its result arrives
+    let open = null; // the newest chat; ended when the next response starts or the pass ends
     let idleSince = new Date();
+    let sessionId = null;
+    let model = null;
+    let result = null;
+    let toolCount = 0;
     let stderr = "";
-    let last = parseClaude([]);
 
-    const endChat = () => {
-      if (!chat) return;
-      finish(chat);
-      chat = null;
+    // A response is complete at its last assistant event, so the chat span
+    // ends then, not when a tool result arrives later.
+    const endOpen = () => {
+      if (!open) return;
+      finish(open.span, open.lastAt);
+      open = null;
     };
-    const sync = (r) => {
-      last = r;
-      learnConversation(r.conversationId);
-      for (const step of r.steps) {
-        const key = step.kind === "chat" ? `chat:${step.messageId}` : `tool:${step.id}`;
-        let span = spans.get(key);
-        if (!span && step.kind === "chat") {
-          endChat();
-          span = track(
-            Sentry.startInactiveSpan({
-              op: "gen_ai.chat",
-              name: `chat ${MODEL}`,
-              parentSpan: parent,
-              startTime: idleSince,
-              attributes: {
-                "gen_ai.operation.name": "chat",
-                "gen_ai.provider.name": "anthropic",
-                "gen_ai.request.model": MODEL,
-                "gen_ai.agent.name": passName,
-                ...runAttrs(),
-              },
-            }),
-          );
-          chat = span;
-          spans.set(key, span);
-        } else if (!span) {
-          span = track(
+
+    const onAssistant = (msg, now) => {
+      if (!model && msg.model) model = msg.model;
+      const id = msg.id ?? `msg_${chats.size}`;
+      let chat = chats.get(id);
+      if (!chat) {
+        endOpen();
+        const span = track(
+          Sentry.startInactiveSpan({
+            op: "gen_ai.chat",
+            name: `chat ${MODEL_ON_SPAN}`,
+            parentSpan: parent,
+            startTime: idleSince,
+            attributes: {
+              "gen_ai.operation.name": "chat",
+              "gen_ai.provider.name": "anthropic",
+              "gen_ai.request.model": MODEL_ON_SPAN,
+              "gen_ai.response.model": red(msg.model || model || MODEL),
+              "gen_ai.response.id": red(id),
+              "gen_ai.agent.name": passName,
+              ...runAttrs(),
+            },
+          }),
+        );
+        chat = { span, usage: claudeUsage(null), lastAt: now };
+        chats.set(id, chat);
+        open = chat;
+        setClaudeUsage(span, chat.usage);
+      }
+      if (chat !== open) return; // a late event for a response that already ended
+      chat.lastAt = now;
+      // Each event of one response repeats the same usage; keep the latest, never add.
+      if (msg.usage) {
+        chat.usage = claudeUsage(msg.usage);
+        setClaudeUsage(chat.span, chat.usage);
+      }
+      for (const block of Array.isArray(msg.content) ? msg.content : []) {
+        if (block?.type !== "tool_use" || tools.has(block.id)) continue;
+        toolCount++;
+        tools.set(
+          block.id,
+          track(
             Sentry.startInactiveSpan({
               op: "gen_ai.execute_tool",
-              name: `execute_tool ${step.name}`,
+              name: `execute_tool ${red(block.name)}`,
               parentSpan: parent,
+              startTime: now,
               attributes: {
                 "gen_ai.operation.name": "execute_tool",
-                "gen_ai.tool.name": step.name,
+                "gen_ai.tool.name": red(block.name),
                 "gen_ai.tool.type": "function",
                 "gen_ai.provider.name": "anthropic",
                 "gen_ai.agent.name": passName,
-                "gen_ai.tool.call.id": step.id,
-                "gen_ai.tool.call.arguments": red(clip(JSON.stringify(step.args), 2000)),
+                "gen_ai.tool.call.id": red(block.id),
+                "gen_ai.tool.call.arguments": safe(JSON.stringify(block.input ?? {}), 2000),
                 ...runAttrs(),
               },
             }),
-          );
-          spans.set(key, span);
-        }
-        if (step.kind === "chat" && span === chat) {
-          span.setAttribute("gen_ai.response.model", step.model || r.model || MODEL);
-          span.setAttribute("gen_ai.response.id", step.messageId);
-          setClaudeUsage(span, step.usage);
-        }
-        if (step.kind === "tool" && step.result !== null && !ended.has(key)) {
-          span.setAttribute("gen_ai.tool.call.result", red(clip(step.result, 2000)));
-          if (step.error) span.setStatus({ code: 2, message: "tool error" });
-          finish(span);
-          ended.add(key);
-        }
+          ),
+        );
       }
+    };
+
+    const onToolResults = (content, now) => {
+      for (const block of Array.isArray(content) ? content : []) {
+        if (block?.type !== "tool_result") continue;
+        const span = tools.get(block.tool_use_id);
+        if (!span) continue;
+        span.setAttribute("gen_ai.tool.call.result", safe(resultText(block.content), 2000));
+        if (block.is_error === true) span.setStatus({ code: 2, message: "tool error" });
+        finish(span, now);
+        tools.delete(block.tool_use_id);
+      }
+      idleSince = now;
+    };
+
+    // The result event's usage is the CLI's own total. Any shortfall against
+    // the chat spans' sum goes on the pass's last chat span, so the spans add
+    // up to the CLI's totals.
+    const onResult = (ev) => {
+      result = ev;
+      if (open && ev.usage) {
+        const totals = claudeUsage(ev.usage);
+        const sums = claudeUsage(null);
+        for (const c of chats.values()) for (const k of Object.keys(sums)) sums[k] += c.usage[k];
+        for (const k of Object.keys(sums)) open.usage[k] += Math.max(0, totals[k] - sums[k]);
+        setClaudeUsage(open.span, open.usage);
+      }
+      endOpen();
     };
 
     const rl = createInterface({ input: child.stdout });
     rl.on("line", (line) => {
-      raw.push(line);
-      lines.push(compactClaudeLine(line));
-      sync(parseClaude(lines));
-      // Tool results mean the model response is over; the next one starts now.
-      if (/^\s*\{\s*"type"\s*:\s*"user"/.test(line)) {
-        endChat();
-        idleSince = new Date();
+      log.write(line + "\n");
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        return;
       }
+      if (!ev || typeof ev !== "object") return;
+      const now = new Date();
+      if (!sessionId && typeof ev.session_id === "string") {
+        sessionId = ev.session_id;
+        learnConversation(sessionId);
+      }
+      if (ev.type === "system" && ev.subtype === "init") {
+        if (ev.model) model = ev.model;
+      } else if (ev.type === "assistant" && ev.message) onAssistant(ev.message, now);
+      else if (ev.type === "user" && ev.message) onToolResults(ev.message.content, now);
+      else if (ev.type === "result") onResult(ev);
     });
     child.stderr.on("data", (d) => {
       stderr = (stderr + d).slice(-4000);
     });
     child.on("error", reject);
     child.on("close", (code) => {
-      endChat();
-      let toolCount = 0;
-      for (const [key, span] of spans) {
-        if (!key.startsWith("tool:")) continue;
-        toolCount++;
-        if (!ended.has(key)) {
-          span.setStatus({ code: 2, message: "no tool result" });
-          finish(span);
-          ended.add(key);
-        }
+      endOpen();
+      for (const span of tools.values()) {
+        span.setStatus({ code: 2, message: "no tool result" });
+        finish(span);
       }
-      writeFileSync(logFile, raw.join("\n") + "\n");
-      const report = last.report ?? "";
+      tools.clear();
+      const report = typeof result?.result === "string" ? result.result : "";
       writeFileSync(reportFile, report);
       if (code !== 0 && stderr) console.error(red(stderr.trim()));
-      resolve({
-        code,
-        threadId: last.conversationId,
-        usage: last.usage,
-        toolCount,
-        report,
-        costUsd: last.costUsd,
-        isError: last.isError,
-      });
+      // A pass succeeds only with exit 0 and a result event that is not an error.
+      let error = null;
+      if (code !== 0) error = `claude exit ${code}`;
+      else if (!result) error = "claude ended without a result event";
+      else if (result.is_error === true) error = `claude result error (${result.subtype || "unknown"})`;
+      let usage = null;
+      if (result?.usage) usage = claudeUsage(result.usage);
+      else {
+        usage = claudeUsage(null);
+        for (const c of chats.values()) for (const k of Object.keys(usage)) usage[k] += c.usage[k];
+      }
+      const costUsd = typeof result?.total_cost_usd === "number" ? result.total_cost_usd : null;
+      log.end(() => resolve({ code, threadId: sessionId, usage, toolCount, report, costUsd, error }));
     });
   });
 }
@@ -372,10 +418,11 @@ async function agentSpan(passName, prompt, fn) {
       name: `invoke_agent ${passName}`,
       attributes: {
         "gen_ai.operation.name": "invoke_agent",
+        "gen_ai.provider.name": PROVIDER,
         "gen_ai.agent.name": passName,
         "gen_ai.pipeline.name": AGENT,
-        "gen_ai.request.model": MODEL,
-        "gen_ai.input.messages": text("user", clip(prompt, 8000)),
+        "gen_ai.request.model": MODEL_ON_SPAN,
+        "gen_ai.input.messages": text("user", prompt, 8000),
         ...runAttrs(),
       },
     },
@@ -384,12 +431,11 @@ async function agentSpan(passName, prompt, fn) {
       try {
         const r = await fn(span);
         if (conversationId) span.setAttribute("gen_ai.conversation.id", conversationId);
-        span.setAttribute("gen_ai.output.messages", text("assistant", clip(r.report, 8000)));
+        span.setAttribute("gen_ai.output.messages", text("assistant", r.report, 8000));
         span.setAttribute("review.tool_calls", r.toolCount);
-        span.setAttribute("review.serious_findings", seriousFindings(r.report));
+        if (!r.error) span.setAttribute("review.serious_findings", seriousFindings(r.report));
         if (r.costUsd !== null && r.costUsd !== undefined) span.setAttribute("review.cost_usd", r.costUsd);
-        if (r.code !== 0) span.setStatus({ code: 2, message: `${ENGINE} exit ${r.code}` });
-        else if (r.isError) span.setStatus({ code: 2, message: `${ENGINE} result error` });
+        if (r.error) span.setStatus({ code: 2, message: red(r.error) });
         return r;
       } finally {
         liveSpans.delete(span);
@@ -416,23 +462,29 @@ function runPass({ parent, passName, prompt, resumeId, n }) {
 const briefText = readFileSync(opt.brief, "utf8");
 
 const result = await Sentry.startSpan(
-  { op: "review.run", name: `review ${opt.arm} ${opt.run}`, attributes: runAttrs() },
+  { op: "review.run", name: `review ${ARM} ${RUN}`, attributes: runAttrs() },
   async (root) => {
     track(root);
     const p1 = await agentSpan("reviewer", briefText, (span) =>
       runPass({ parent: span, passName: "reviewer", prompt: briefText, n: 1 }),
     );
     const out = { pass1: p1 };
-    const serious = seriousFindings(p1.report);
+    // A failed pass 1 never starts pass 2, whatever its text says.
+    const serious = p1.error ? 0 : seriousFindings(p1.report);
     root.setAttribute("review.pass1_serious", serious);
-    if (opt.arm === "sibling" && serious > 0 && p1.threadId) {
-      const p2 = await agentSpan("sibling_search", SIBLING_PROMPT, (span) => {
+    if (opt.arm === "sibling" && !p1.error && serious > 0 && p1.threadId) {
+      const p2 = await agentSpan("sibling_search", SIBLING_PROMPT, async (span) => {
         span.setAttribute("sibling.findings_in", serious);
-        return runPass({ parent: span, passName: "sibling_search", prompt: SIBLING_PROMPT, resumeId: p1.threadId, n: 2 });
+        const r = await runPass({ parent: span, passName: "sibling_search", prompt: SIBLING_PROMPT, resumeId: p1.threadId, n: 2 });
+        // The run keeps pass 1's conversation id; pass 2's own id is kept here.
+        if (r.threadId) span.setAttribute("review.pass2_session_id", red(r.threadId));
+        return r;
       });
       out.pass2 = p2;
       root.setAttribute("sibling.sites_checked", (p2.report.match(/siblings?:/gi) || []).length);
     }
+    out.failed = [out.pass1, out.pass2].some((p) => p && p.error);
+    if (out.failed) root.setStatus({ code: 2, message: "a pass failed" });
     out.traceId = root.spanContext().traceId;
     liveSpans.delete(root);
     return out;
@@ -445,8 +497,9 @@ const passSummary = (p, withThread) =>
     ...(withThread ? { thread: p.threadId } : {}),
     usage: p.usage,
     tools: p.toolCount,
-    serious: seriousFindings(p.report),
+    serious: p.error ? null : seriousFindings(p.report),
     ...(ENGINE === "claude" ? { cost_usd: p.costUsd } : {}),
+    error: p.error,
   };
 
 writeFileSync(
@@ -465,4 +518,12 @@ writeFileSync(
   ),
 );
 await Sentry.flush(10000);
-console.log(`done ${opt.arm} ${opt.run} trace ${result.traceId}`);
+if (result.failed) {
+  for (const [name, p] of [["pass 1", result.pass1], ["pass 2", result.pass2]]) {
+    if (p?.error) console.error(`${name} failed: ${red(p.error)}`);
+  }
+  console.log(`failed ${opt.arm} ${opt.run} trace ${result.traceId}`);
+  process.exitCode = 1;
+} else {
+  console.log(`done ${opt.arm} ${opt.run} trace ${result.traceId}`);
+}
