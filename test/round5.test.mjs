@@ -3,7 +3,9 @@
 // CLI and env with a fake codex/claude binary (test/fixtures/round5/fake-cli.mjs)
 // and a local stand-in for Sentry on 127.0.0.1; pure functions are called
 // through their exports. Sentry helpers are copied from round3.test.mjs.
-// Signals go only to the runner pid each test spawned. Temp folders live under
+// Signals go only to the runner pid each test spawned, and in teardown to a
+// fake reviewer only while `ps` shows that pid still runs that test's fake
+// (a pid the OS reused is left alone). Temp folders live under
 // os.tmpdir(). Secret-looking values are built by concatenation.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
@@ -12,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import zlib from "node:zlib";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { redact, seriousFindings } from "../lib/engine.mjs";
@@ -29,7 +31,7 @@ const OPTS = { home: "/home/dev", user: "dev", terms: [] };
 
 // Cleanup bookkeeping
 const children = new Set();
-const fakePids = new Set();
+const fakePids = new Map(); // pid -> bin path of the fake it ran
 const servers = new Set();
 const tempDirs = new Set();
 after(() => {
@@ -38,7 +40,8 @@ after(() => {
       c.kill("SIGKILL");
     } catch {}
   }
-  for (const pid of fakePids) {
+  for (const [pid, bin] of fakePids) {
+    if (!stillOurFake(pid, bin)) continue;
     try {
       process.kill(pid, "SIGKILL");
     } catch {}
@@ -62,6 +65,21 @@ function chmodAll(dir) {
       fs.chmodSync(p, 0o700);
     } catch {}
     if (e.isDirectory()) chmodAll(p);
+  }
+}
+
+// True only while `pid` still runs the fake at `bin`, so teardown never
+// signals a process that reused the pid of a fake that already exited.
+function stillOurFake(pid, bin) {
+  try {
+    process.kill(pid, 0);
+  } catch (e) {
+    if (e.code !== "EPERM") return false;
+  }
+  try {
+    return execFileSync("/bin/ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" }).includes(bin);
+  } catch {
+    return false;
   }
 }
 
@@ -267,7 +285,11 @@ async function startReview(ctx, { engine, arm = "sibling", run = "T1", model, br
       });
     });
     children.delete(child);
-    for (const c of calls(ctx)) fakePids.add(c.pid);
+    // Keep a fake on the kill list only while it still runs; drop it once gone.
+    for (const c of calls(ctx)) {
+      if (stillOurFake(c.pid, bin)) fakePids.set(c.pid, bin);
+      else fakePids.delete(c.pid);
+    }
     await new Promise((r) => setTimeout(r, 200));
     await sentry.close();
     const summaryPath = path.join(path.resolve(cwd, out), "summary.json");
@@ -496,7 +518,7 @@ async function startSlow(ctx, { onSignal = "exit", graceMs = 800, engine = "clau
   const bin = writeFake(ctx, engine, [{ fixture: fx, exitCode: 0 }], { onSignal, graceMs });
   const h = await startReview(ctx, { engine, arm: "plain", briefPath: writeBrief(ctx), bin });
   const started = await waitFor(() => calls(ctx)[0], 15000, "the fake reviewer to start");
-  fakePids.add(started.pid);
+  fakePids.set(started.pid, bin);
   return { ...h, fakePid: started.pid };
 }
 
