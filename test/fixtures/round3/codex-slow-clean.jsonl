@@ -1,0 +1,5 @@
+{"__sleep":2500}
+{"type":"thread.started","thread_id":"01a29b7b-0000-7000-8000-00000000abcd"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"## Findings\n\nNone.\n"}}
+{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":500,"output_tokens":100,"reasoning_output_tokens":10}}
