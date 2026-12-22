@@ -7,7 +7,7 @@
 // is put on a span.
 import * as Sentry from "@sentry/node";
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync, mkdirSync, rmSync, createWriteStream, openSync, closeSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, rmSync, createWriteStream, openSync, closeSync, statSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { join, resolve as resolvePath } from "node:path";
 import { homedir, userInfo } from "node:os";
@@ -80,6 +80,37 @@ const safe = (s, n) => clip(red(s), n);
 // Tool arguments: each value is redacted before JSON escaping, then clipped.
 const safeArgs = (args, n) => clip(redactArgs(args, PRIVACY), n);
 
+// One run at a time per output folder: the lock file is created with an
+// exclusive create, so of two runs on one folder only the first gets it. The
+// second stops here, before Sentry starts or any reviewer runs. The lock goes
+// when this process exits. A lock left by a killed run stays until removed.
+mkdirSync(OUT, { recursive: true });
+const LOCK = join(OUT, "review.lock");
+try {
+  const fd = openSync(LOCK, "wx");
+  writeFileSync(fd, `${process.pid}\n`);
+  closeSync(fd);
+} catch (e) {
+  if (e.code === "EEXIST") {
+    console.error(`another run is using this --out folder (${LOCK} exists); stopping before any reviewer starts. If no run is active, remove that file.`);
+  } else {
+    console.error(`cannot lock the --out folder (${e.code || "error"}); stopping before any reviewer starts`);
+  }
+  process.exit(3);
+}
+const releaseLock = () => {
+  try {
+    rmSync(LOCK, { force: true });
+  } catch {}
+};
+process.on("exit", releaseLock);
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(sig, () => {
+    releaseLock();
+    process.exit(128 + ({ SIGINT: 2, SIGTERM: 15, SIGHUP: 1 })[sig]);
+  });
+}
+
 Sentry.init({
   dsn: process.env.SENTRY_DSN,
   tracesSampleRate: 1.0,
@@ -87,8 +118,6 @@ Sentry.init({
   release: "sibling-review@0.1.0",
   debug: Boolean(process.env.SENTRY_DEBUG),
 });
-
-mkdirSync(OUT, { recursive: true });
 
 const text = (role, content, n) => JSON.stringify([{ role, parts: [{ type: "text", content: safe(content, n) }] }]);
 
@@ -181,6 +210,7 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
       resolve(failedStart(`cannot remove the old report (${e.code || "error"})`));
       return;
     }
+    const passStart = Date.now();
     const log = openEventLog(logFile, "codex");
     if (log.error) {
       resolve(failedStart(log.error));
@@ -302,8 +332,12 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
       }
       closeChat();
       for (const s of tools.values()) finish(s);
+      // The report must be written after this pass started. The tolerance
+      // covers file systems whose clocks keep whole seconds only.
       let report = "";
+      let stale = false;
       try {
+        stale = statSync(reportFile).mtimeMs < passStart - 2000;
         report = readFileSync(reportFile, "utf8");
       } catch {}
       // A pass succeeds only with a start, exit 0 and a report from this run.
@@ -312,6 +346,7 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
       else if (log.error) error = log.error;
       else if (code !== 0) error = `codex exit ${code}`;
       else if (!report.trim()) error = "codex wrote no report";
+      else if (stale) error = "codex report is older than this pass";
       log.end(() => resolve({ code, threadId, usage: lastUsage, toolCount, report, costUsd: null, error: error || log.error }));
     }
   });
