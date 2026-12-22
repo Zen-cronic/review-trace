@@ -24,6 +24,7 @@ const { values: opt } = parseArgs({
     out: { type: "string" }, // folder for reports and event logs
     model: { type: "string" }, // default depends on the engine
     effort: { type: "string", default: "high" }, // Codex only
+    "read-dir": { type: "string", multiple: true }, // extra read-only folder for Claude; repeatable
   },
 });
 for (const k of ["arm", "run", "target", "brief", "out"]) {
@@ -44,6 +45,21 @@ try {
   TARGET_REAL = realpathSync(opt.target);
 } catch {
   TARGET_REAL = resolvePath(opt.target);
+}
+// Extra read-only folders (--read-dir), as resolved real paths with
+// duplicates collapsed. A path that does not exist stops the run here, before
+// Sentry starts or any reviewer runs. Only the Claude engine uses them; Codex's
+// read-only sandbox already reads anywhere, so its command line is unchanged.
+const READ_DIRS = [];
+for (const d of opt["read-dir"] || []) {
+  let real;
+  try {
+    real = realpathSync(d);
+  } catch (e) {
+    console.error(`--read-dir path cannot be found (${e.code || "error"}); stopping before any reviewer starts`);
+    process.exit(2);
+  }
+  if (!READ_DIRS.includes(real)) READ_DIRS.push(real);
 }
 const CODEX = process.env.CODEX_BIN || "codex";
 const CLAUDE = process.env.CLAUDE_BIN || "claude";
@@ -625,7 +641,7 @@ async function agentSpan(passName, prompt, fn) {
 function runPass({ parent, passName, prompt, resumeId, n }) {
   const files = { logFile: join(OUT, `pass${n}.jsonl`), reportFile: join(OUT, `pass${n}.md`) };
   if (ENGINE === "claude") {
-    return claudePass({ parent, passName, prompt, args: claudeArgs({ target: TARGET_REAL, model: MODEL, resumeId }), ...files });
+    return claudePass({ parent, passName, prompt, args: claudeArgs({ target: TARGET_REAL, model: MODEL, resumeId, readDirs: READ_DIRS }), ...files });
   }
   return codexPass({
     parent,

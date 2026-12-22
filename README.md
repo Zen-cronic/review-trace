@@ -42,6 +42,7 @@ Options:
 - `--engine codex|claude` (default `codex`): which CLI does the review. See "Engines" below.
 - `--model`: the model. Default `gpt-6.3-astra` for Codex and `claude-opus-5-5` for Claude Code.
 - `--effort` (default `high`): Codex reasoning effort. Claude Code ignores it.
+- `--read-dir <path>` (repeatable): an extra folder the Claude reviewer may read but not write, such as a spec folder. It must exist. Codex ignores it.
 
 Environment (all optional except `SENTRY_DSN`, see `.env.example`):
 
