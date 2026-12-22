@@ -366,16 +366,20 @@ for (const [label, content] of [["a dead pid", null], ["no pid (empty)", ""]]) {
   });
 }
 
-test("I1: an old review.lock.guard with a dead pid and no review.lock makes acquireLock return null and leaves the guard (a guard present means held)", async () => {
+test("I1: an old review.lock.guard with a dead pid and no review.lock does not block: acquireLock takes the lock and leaves the guard untouched", async () => {
   const acquireLock = await lockSeam();
   const dir = makeOutside("sr-round7-lock-");
   const guardText = `${deadPid()}\n`;
   writeOldGuard(path.join(dir, GUARD), guardText);
-  const h = acquireLock(dir, { pid: livePid(), waitMs: 300 });
-  if (h) h.release();
-  assert.equal(h, null, "acquireLock took the lock while review.lock.guard was present");
-  assert.equal(guardOf(dir), guardText, "the guard was removed or changed by a runner that did not create it");
-  assert.equal(lockOf(dir), null, "a review.lock was left behind");
+  const pid = livePid();
+  const h = acquireLock(dir, { pid, waitMs: 300 });
+  assert.ok(h, "acquireLock returned null although no review.lock existed (a lone guard must not block creating the lock)");
+  assert.ok(holds(dir, pid), `review.lock was not created with the holder's pid: ${JSON.stringify(String(lockOf(dir)).slice(0, 40))}`);
+  assert.equal(guardOf(dir), guardText, "acquireLock removed or changed a guard it did not create");
+  try {
+    h.release();
+  } catch {}
+  assert.equal(guardOf(dir), guardText, "release() removed or changed a guard it did not create");
 });
 
 test("I1 (DERIVED): release() never removes an old review.lock.guard it did not create", async () => {

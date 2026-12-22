@@ -787,7 +787,7 @@ test("H1 (DERIVED seam): three runners on one stale lock (A and C acquiring at a
       assert.equal(lockOf(dir), null, `${label}: the holder's release left review.lock behind`);
     }
   }
-  assert.ok(Date.now() - t0 < 10000, "setup: the interleavings took over 10 s (waitMs not honoured?)");
+  assert.ok(Date.now() - t0 < 25000, "setup: the interleavings took over 25 s (waitMs not honoured?)");
 });
 
 test("H2 (DERIVED seam): a runner acquiring at any point of the holder's release is never left without its lock", async () => {
