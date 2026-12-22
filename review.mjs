@@ -7,13 +7,14 @@
 // is put on a span.
 import * as Sentry from "@sentry/node";
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync, mkdirSync, rmSync, createWriteStream, openSync, closeSync, statSync, fstatSync, realpathSync, renameSync, linkSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, rmSync, createWriteStream, openSync, statSync, realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { join, resolve as resolvePath } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { parseArgs } from "node:util";
 import { codexArgs, claudeArgs, claudeUsage, redact, redactArgs, resultText, seriousFindings, spanAttributes } from "./lib/engine.mjs";
 import { createEventLog } from "./lib/event-log.mjs";
+import { acquireLock } from "./lib/lock.mjs";
 
 const { values: opt } = parseArgs({
   options: {
@@ -150,109 +151,30 @@ const safe = (s, n) => clip(red(s), n);
 // Tool arguments: each value is redacted before JSON escaping, then clipped.
 const safeArgs = (args, n) => clip(redactArgs(args, PRIVACY), n);
 
-// One run at a time per output folder: the lock file is created with an
-// exclusive create, so of two runs on one folder only the first gets it. The
-// second stops here, before Sentry starts or any reviewer runs. The lock holds
-// the pid of the run that made it. A lock whose pid is no longer running (a
-// run killed outright) is removed with one line on stderr and this run goes
-// on; an empty or unreadable lock counts as held. On exit a run removes the
-// lock only if it is still the file this run created.
+// One run at a time per output folder (lib/lock.mjs): review.lock is created
+// with an exclusive create and holds this run's pid, so of two runs on one
+// folder only the first gets it. The second stops here with exit 3, before
+// Sentry starts or any reviewer runs. A lock whose pid is no longer running
+// (a run killed outright) is removed with one line on stderr and this run goes
+// on; an empty, unreadable, oversized or non-regular lock counts as held.
+// Every removal, stale or on exit, happens under a short guard file and only
+// after the lock is checked again, so a run never removes another run's lock.
 mkdirSync(OUT, { recursive: true });
 const LOCK = join(OUT, "review.lock");
-const LOCK_TEXT = `${process.pid}\n`;
-let lockId = null; // dev and inode of the lock this run created
-let lockReleased = false;
-const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino;
-
-function createLock() {
-  const fd = openSync(LOCK, "wx");
-  try {
-    writeFileSync(fd, LOCK_TEXT);
-    lockId = fstatSync(fd, { bigint: true });
-  } catch (e) {
-    // A lock this run made but could not fill would look held forever.
-    try {
-      rmSync(LOCK, { force: true });
-    } catch {}
-    throw e;
-  } finally {
-    closeSync(fd);
-  }
+let lock = null;
+try {
+  lock = acquireLock(OUT, {
+    onStale: (pid) => console.error(`removed a stale review.lock left by process ${pid}, which is no longer running`),
+  });
+} catch (e) {
+  console.error(`cannot lock the --out folder (${e.code || "error"}); stopping before any reviewer starts`);
+  process.exit(3);
 }
-
-const pidRunning = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e.code !== "ESRCH";
-  }
-};
-
-// Removes the lock if it names a pid that is not running. The lock is moved
-// aside first and checked to be the same file, so a lock another run created
-// in the meantime is put back, not removed.
-function removeStaleLock() {
-  let before;
-  let pid;
-  try {
-    before = statSync(LOCK, { bigint: true });
-    const m = /^\s*(\d+)\s*$/.exec(readFileSync(LOCK, "utf8"));
-    if (!m) return false;
-    pid = Number(m[1]);
-  } catch {
-    return false;
-  }
-  if (!(pid > 0) || pid === process.pid || pidRunning(pid)) return false;
-  const aside = `${LOCK}.stale-${process.pid}`;
-  try {
-    renameSync(LOCK, aside);
-  } catch {
-    return false;
-  }
-  let moved = null;
-  try {
-    moved = statSync(aside, { bigint: true });
-  } catch {}
-  if (!moved || !sameFile(moved, before)) {
-    try {
-      linkSync(aside, LOCK);
-    } catch {}
-    try {
-      rmSync(aside, { force: true });
-    } catch {}
-    return false;
-  }
-  try {
-    rmSync(aside, { force: true });
-  } catch {}
-  console.error(`removed a stale review.lock left by process ${pid}, which is no longer running`);
-  return true;
+if (!lock) {
+  console.error(`another run is using this --out folder (${LOCK} exists); stopping before any reviewer starts. If no run is active, remove that file.`);
+  process.exit(3);
 }
-
-for (let attempt = 0; ; attempt++) {
-  try {
-    createLock();
-    break;
-  } catch (e) {
-    if (e.code === "EEXIST" && attempt === 0 && removeStaleLock()) continue;
-    if (e.code === "EEXIST") {
-      console.error(`another run is using this --out folder (${LOCK} exists); stopping before any reviewer starts. If no run is active, remove that file.`);
-    } else {
-      console.error(`cannot lock the --out folder (${e.code || "error"}); stopping before any reviewer starts`);
-    }
-    process.exit(3);
-  }
-}
-const releaseLock = () => {
-  if (lockReleased || !lockId) return;
-  lockReleased = true;
-  try {
-    if (!sameFile(statSync(LOCK, { bigint: true }), lockId)) return;
-    if (readFileSync(LOCK, "utf8") !== LOCK_TEXT) return;
-    rmSync(LOCK, { force: true });
-  } catch {}
-};
+const releaseLock = () => lock.release();
 process.on("exit", releaseLock);
 
 // On SIGINT, SIGTERM or SIGHUP the reviewer gets the same signal, and SIGKILL
