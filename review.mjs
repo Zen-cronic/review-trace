@@ -7,7 +7,7 @@
 // is put on a span.
 import * as Sentry from "@sentry/node";
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync, mkdirSync, rmSync, createWriteStream } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, rmSync, createWriteStream, openSync, closeSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { join, resolve as resolvePath } from "node:path";
 import { homedir, userInfo } from "node:os";
@@ -117,6 +117,60 @@ function learnConversation(id) {
   for (const s of liveSpans) s.setAttribute("gen_ai.conversation.id", id);
 }
 
+const failedStart = (error) => ({ code: null, threadId: null, usage: null, toolCount: 0, report: "", costUsd: null, error });
+
+// The raw event log of one pass. It is opened before the reviewer starts, so
+// a log that cannot be opened stops the pass before anything runs. While the
+// disk is behind, the reviewer's output is paused, so at most one chunk waits
+// in memory. A write error is kept and fails the pass.
+function openEventLog(logFile, label) {
+  let fd;
+  try {
+    fd = openSync(logFile, "w");
+  } catch (e) {
+    return { error: `${label} event log cannot be opened (${e.code || "error"})` };
+  }
+  const stream = createWriteStream(null, { fd });
+  const log = { error: null, source: null, stopped: false };
+  stream.on("error", (e) => {
+    if (!log.error) log.error = `${label} event log write failed (${e.code || "error"})`;
+    log.onError?.();
+  });
+  stream.on("drain", () => {
+    if (log.source && !log.stopped) log.source.resume();
+  });
+  log.write = (line) => {
+    if (log.error) return;
+    if (!stream.write(line + "\n") && log.source) log.source.pause();
+  };
+  log.end = (cb) => {
+    log.stopped = true;
+    log.source?.resume();
+    if (log.error || stream.destroyed) {
+      stream.destroy();
+      cb();
+      return;
+    }
+    stream.end(() => cb());
+  };
+  log.abandon = () => {
+    try {
+      closeSync(fd);
+    } catch {}
+  };
+  return log;
+}
+
+// Starts a reviewer. A spawn that throws (an argument list too long, a NUL
+// in an argument) comes back as an error, like a reviewer that cannot start.
+function startChild(bin, args, options, label) {
+  try {
+    return { child: spawn(bin, args, options) };
+  } catch (e) {
+    return { error: `${label} failed to start (${e.code || "error"})` };
+  }
+}
+
 // Run one Codex pass and mirror its event stream into spans under parent.
 function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
   return new Promise((resolve) => {
@@ -124,14 +178,23 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
     try {
       rmSync(reportFile, { force: true });
     } catch (e) {
-      resolve({ code: null, threadId: null, usage: null, toolCount: 0, report: "", costUsd: null, error: `cannot remove the old report (${e.code || "error"})` });
+      resolve(failedStart(`cannot remove the old report (${e.code || "error"})`));
       return;
     }
-    const child = spawn(CODEX, [...args, "--json", "-o", reportFile, prompt], {
-      cwd: opt.target,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const log = createWriteStream(logFile);
+    const log = openEventLog(logFile, "codex");
+    if (log.error) {
+      resolve(failedStart(log.error));
+      return;
+    }
+    const started = startChild(CODEX, [...args, "--json", "-o", reportFile, prompt], { cwd: opt.target, stdio: ["ignore", "pipe", "pipe"] }, "codex");
+    if (started.error) {
+      log.abandon();
+      resolve(failedStart(started.error));
+      return;
+    }
+    const { child } = started;
+    log.source = child.stdout;
+    log.onError = () => child.kill("SIGTERM");
     const tools = new Map();
     let chat = null;
     let threadId = null;
@@ -246,9 +309,10 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
       // A pass succeeds only with a start, exit 0 and a report from this run.
       let error = null;
       if (startError) error = startError;
+      else if (log.error) error = log.error;
       else if (code !== 0) error = `codex exit ${code}`;
       else if (!report.trim()) error = "codex wrote no report";
-      log.end(() => resolve({ code, threadId, usage: lastUsage, toolCount, report, costUsd: null, error }));
+      log.end(() => resolve({ code, threadId, usage: lastUsage, toolCount, report, costUsd: null, error: error || log.error }));
     }
   });
 }
@@ -269,11 +333,23 @@ const setClaudeUsage = (span, u) => {
 // the full raw stream goes to the log file only.
 function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
   return new Promise((resolve) => {
-    const child = spawn(CLAUDE, args, { cwd: opt.target, stdio: ["pipe", "pipe", "pipe"] });
+    const log = openEventLog(logFile, "claude");
+    if (log.error) {
+      resolve(failedStart(log.error));
+      return;
+    }
+    const started = startChild(CLAUDE, args, { cwd: opt.target, stdio: ["pipe", "pipe", "pipe"] }, "claude");
+    if (started.error) {
+      log.abandon();
+      resolve(failedStart(started.error));
+      return;
+    }
+    const { child } = started;
+    log.source = child.stdout;
+    log.onError = () => child.kill("SIGTERM");
     child.stdin.on("error", () => {});
     child.stdin.end(prompt);
 
-    const log = createWriteStream(logFile);
     const chats = new Map(); // message id -> { span, usage, lastAt }
     const tools = new Map(); // tool_use id -> span, until its result arrives
     let open = null; // the newest chat; ended when the next response starts or the pass ends
@@ -439,11 +515,19 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
       }
       tools.clear();
       const report = typeof result?.result === "string" ? result.result : "";
-      writeFileSync(reportFile, report);
+      let reportError = null;
+      try {
+        writeFileSync(reportFile, report);
+      } catch (e) {
+        reportError = `claude report cannot be written (${e.code || "error"})`;
+      }
       if (code !== 0 && stderr) console.error(red(stderr.trim()));
-      // A pass succeeds only with exit 0 and a result event whose is_error is false.
+      // A pass succeeds only with exit 0 and a result event whose is_error is
+      // false, with its event log and report written in full.
       let error = null;
       if (startError) error = startError;
+      else if (log.error) error = log.error;
+      else if (reportError) error = reportError;
       else if (code !== 0) error = `claude exit ${code}`;
       else if (!result) error = "claude ended without a result event";
       else if (result.is_error === true) error = `claude result error (${result.subtype || "unknown"})`;
@@ -455,7 +539,7 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
         for (const c of chats.values()) for (const k of Object.keys(usage)) usage[k] += c.usage[k];
       }
       const costUsd = typeof result?.total_cost_usd === "number" ? result.total_cost_usd : null;
-      log.end(() => resolve({ code, threadId: sessionId, usage, toolCount, report, costUsd, error }));
+      log.end(() => resolve({ code, threadId: sessionId, usage, toolCount, report, costUsd, error: error || log.error }));
     }
   });
 }
