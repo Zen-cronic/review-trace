@@ -197,8 +197,11 @@ process.on("exit", releaseLock);
 
 // On SIGINT, SIGTERM or SIGHUP the reviewer gets the same signal, and SIGKILL
 // if it is still running 5 s later (or at once on a second signal). The lock
-// stays until the reviewer has exited; then it goes and the run exits
-// non-zero, with no further pass.
+// stays until the reviewer has exited; then it goes, no further pass starts,
+// the open spans end marked with the signal, summary.json says which pass was
+// interrupted, Sentry gets up to 2 s to send it all (finishInterrupted), and
+// the run exits 128 + the signal number. The first signal decides all of
+// that; a later one only kills the reviewer.
 let activeChild = null;
 const childRunning = (c) => Boolean(c) && c.pid !== undefined && c.exitCode === null && c.signalCode === null;
 const SIGNAL_NUMBERS = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 };
@@ -211,12 +214,18 @@ for (const sig of Object.keys(SIGNAL_NUMBERS)) {
       return;
     }
     stopping = sig;
-    const stop = () => {
+    const stop = (reviewer) => {
       releaseLock();
-      process.exit(128 + SIGNAL_NUMBERS[sig]);
+      let finishing;
+      try {
+        finishing = finishInterrupted(sig, reviewer);
+      } catch {
+        finishing = Promise.resolve();
+      }
+      finishing.catch(() => {}).finally(() => process.exit(128 + SIGNAL_NUMBERS[sig]));
     };
     if (!childRunning(child)) {
-      stop();
+      stop(null);
       return;
     }
     const timer = setTimeout(() => {
@@ -224,7 +233,7 @@ for (const sig of Object.keys(SIGNAL_NUMBERS)) {
     }, 5000);
     child.once("exit", () => {
       clearTimeout(timer);
-      stop();
+      stop(child);
     });
     child.kill(sig);
   });
@@ -248,11 +257,13 @@ const PROVIDER = ENGINE === "claude" ? "anthropic" : "openai";
 
 // One conversation id per run, set on every span (R5, R10). Spans still open
 // when the id first arrives get it then.
+// liveSpans holds every span not yet ended, with its kind: "run", "agent" or
+// "step" (chat and tool spans), so an interrupted run can end them all.
 let conversationId = null;
-const liveSpans = new Set();
+const liveSpans = new Map();
 const runAttrs = () => spanAttributes({ arm: ARM, run: RUN, engine: ENGINE, conversationId });
-const track = (span) => {
-  liveSpans.add(span);
+const track = (span, kind = "step") => {
+  liveSpans.set(span, kind);
   return span;
 };
 const finish = (span, endTime) => {
@@ -262,7 +273,7 @@ const finish = (span, endTime) => {
 function learnConversation(id) {
   if (!id || conversationId) return;
   conversationId = id;
-  for (const s of liveSpans) s.setAttribute("gen_ai.conversation.id", id);
+  for (const s of liveSpans.keys()) s.setAttribute("gen_ai.conversation.id", id);
 }
 
 const failedStart = (error) => ({ code: null, threadId: null, usage: null, toolCount: 0, report: "", costUsd: null, error });
@@ -367,7 +378,7 @@ function startChild(bin, args, options, label) {
 }
 
 // Run one Codex pass and mirror its event stream into spans under parent.
-function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
+function codexPass({ parent, passName, args, prompt, logFile, reportFile, progress }) {
   return new Promise((resolve) => {
     // Success needs a report written by this run, so an old one goes first.
     try {
@@ -440,6 +451,7 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
       }
       if (ev.type === "thread.started") {
         threadId = ev.thread_id;
+        progress.threadId = threadId;
         learnConversation(threadId);
       }
       const item = ev.item;
@@ -472,6 +484,7 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
             finish(span);
             tools.delete(item.id);
             toolCount++;
+            progress.toolCount = toolCount;
           }
           if (tools.size === 0) openChat();
         }
@@ -538,7 +551,7 @@ const setClaudeUsage = (span, u) => {
 
 // Run one Claude Code pass. Each event line is handled once as it arrives;
 // the full raw stream goes to the log file only.
-function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
+function claudePass({ parent, passName, args, prompt, logFile, reportFile, progress }) {
   return new Promise((resolve) => {
     const log = openEventLog(logFile, "claude");
     if (log.error) {
@@ -623,6 +636,7 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
       for (const block of Array.isArray(msg.content) ? msg.content : []) {
         if (block?.type !== "tool_use" || tools.has(block.id)) continue;
         toolCount++;
+        progress.toolCount = toolCount;
         tools.set(
           block.id,
           track(
@@ -696,6 +710,7 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
       const now = new Date();
       if (!sessionId && typeof ev.session_id === "string") {
         sessionId = ev.session_id;
+        progress.threadId = sessionId;
         learnConversation(sessionId);
       }
       if (ev.type === "system" && ev.subtype === "init") {
@@ -772,7 +787,7 @@ async function agentSpan(passName, prompt, fn) {
       },
     },
     async (span) => {
-      track(span);
+      track(span, "agent");
       try {
         const r = await fn(span);
         if (conversationId) span.setAttribute("gen_ai.conversation.id", conversationId);
@@ -789,52 +804,31 @@ async function agentSpan(passName, prompt, fn) {
   );
 }
 
+// The pass now running (its number, and the session id and tool count seen so
+// far), the passes that have ended, the run span, and whether the run has
+// written its own summary.json. An interrupted run reports from these.
+let currentPass = null;
+const passResults = {};
+let runSpan = null;
+let finished = false;
+
 // Run one pass with the chosen engine. Prompts and report files are the same for both.
 function runPass({ parent, passName, prompt, resumeId, n }) {
   const files = { logFile: join(OUT, `pass${n}.jsonl`), reportFile: join(OUT, `pass${n}.md`) };
+  const progress = { n, threadId: null, toolCount: 0 };
+  currentPass = progress;
   if (ENGINE === "claude") {
-    return claudePass({ parent, passName, prompt, args: claudeArgs({ target: TARGET_REAL, model: MODEL, resumeId, readDirs: READ_DIRS, readFiles: READ_FILES }), ...files });
+    return claudePass({ parent, passName, prompt, progress, args: claudeArgs({ target: TARGET_REAL, model: MODEL, resumeId, readDirs: READ_DIRS, readFiles: READ_FILES }), ...files });
   }
   return codexPass({
     parent,
     passName,
     prompt,
+    progress,
     args: codexArgs({ target: opt.target, model: MODEL, effort: opt.effort, resumeId }),
     ...files,
   });
 }
-
-const briefText = readFileSync(opt.brief, "utf8");
-
-const result = await Sentry.startSpan(
-  { op: "review.run", name: `review ${ARM} ${RUN}`, attributes: runAttrs() },
-  async (root) => {
-    track(root);
-    const p1 = await agentSpan("reviewer", briefText, (span) =>
-      runPass({ parent: span, passName: "reviewer", prompt: briefText, n: 1 }),
-    );
-    const out = { pass1: p1 };
-    // A failed pass 1 never starts pass 2, whatever its text says.
-    const serious = p1.error ? 0 : seriousFindings(p1.report);
-    root.setAttribute("review.pass1_serious", serious);
-    if (opt.arm === "sibling" && !p1.error && serious > 0 && p1.threadId) {
-      const p2 = await agentSpan("sibling_search", SIBLING_PROMPT, async (span) => {
-        span.setAttribute("sibling.findings_in", serious);
-        const r = await runPass({ parent: span, passName: "sibling_search", prompt: SIBLING_PROMPT, resumeId: p1.threadId, n: 2 });
-        // The run keeps pass 1's conversation id; pass 2's own id is kept here.
-        if (r.threadId) span.setAttribute("review.pass2_session_id", red(r.threadId));
-        return r;
-      });
-      out.pass2 = p2;
-      root.setAttribute("sibling.sites_checked", (p2.report.match(/siblings?:/gi) || []).length);
-    }
-    out.failed = [out.pass1, out.pass2].some((p) => p && p.error);
-    if (out.failed) root.setStatus({ code: 2, message: "a pass failed" });
-    out.traceId = root.spanContext().traceId;
-    liveSpans.delete(root);
-    return out;
-  },
-);
 
 const passSummary = (p, withThread) =>
   p && {
@@ -847,21 +841,102 @@ const passSummary = (p, withThread) =>
     error: p.error,
   };
 
-writeFileSync(
-  join(OUT, "summary.json"),
-  JSON.stringify(
-    {
-      arm: opt.arm,
-      run: opt.run,
-      engine: ENGINE,
-      traceId: result.traceId,
-      pass1: passSummary(result.pass1, true),
-      pass2: passSummary(result.pass2, false),
-    },
-    null,
-    2,
-  ),
+const writeSummary = (traceId, pass1, pass2, extra = {}) =>
+  writeFileSync(join(OUT, "summary.json"), JSON.stringify({ arm: opt.arm, run: opt.run, engine: ENGINE, traceId, ...extra, pass1, pass2 }, null, 2));
+
+// After a stop signal, once the reviewer has exited: every span still open
+// (tool and chat spans first, then the agent span, then review.run) ends with
+// an error status and review.interrupted set to the signal's name.
+// summary.json keeps the passes that ended and marks the one that was running
+// as interrupted; no pass after it is listed. Sentry then gets at most 2 s to
+// send it all, and none when it is not configured. A signal that comes after
+// the run wrote its own summary.json only waits for the send.
+const INTERRUPT_FLUSH_MS = 2000;
+async function finishInterrupted(sig, reviewer) {
+  if (!finished) {
+    const order = { step: 0, agent: 1, run: 2 };
+    const open = [...liveSpans].sort((a, b) => order[a[1]] - order[b[1]]);
+    for (const [span] of open) {
+      try {
+        span.setAttribute("review.interrupted", sig);
+        span.setStatus({ code: 2, message: "aborted" });
+        finish(span);
+      } catch {}
+    }
+    const live = currentPass && !passResults[`pass${currentPass.n}`] ? currentPass : null;
+    const cut = live && {
+      code: reviewer ? reviewer.exitCode : null,
+      ...(live.n === 1 ? { thread: live.threadId } : {}),
+      usage: null,
+      tools: live.toolCount,
+      serious: null,
+      ...(ENGINE === "claude" ? { cost_usd: null } : {}),
+      error: `interrupted by ${sig}`,
+      interrupted: sig,
+    };
+    const pass1 = live?.n === 1 ? cut : passSummary(passResults.pass1, true);
+    const pass2 = live?.n === 2 ? cut : passSummary(passResults.pass2, false);
+    let traceId = null;
+    try {
+      traceId = runSpan ? runSpan.spanContext().traceId : null;
+    } catch {}
+    try {
+      writeSummary(traceId, pass1, pass2, { interrupted: sig });
+    } catch (e) {
+      console.error(`summary.json cannot be written (${e.code || "error"})`);
+    }
+    console.error(`stopped by ${sig} ${opt.arm} ${opt.run} trace ${traceId}`);
+  }
+  if (!Sentry.getClient()?.getDsn()) return;
+  let timer;
+  await Promise.race([Sentry.flush(INTERRUPT_FLUSH_MS).catch(() => {}), new Promise((r) => (timer = setTimeout(r, INTERRUPT_FLUSH_MS)))]);
+  clearTimeout(timer);
+}
+
+// Once a stop signal has come, the run goes no further: finishInterrupted
+// ends it and exits.
+const halted = () => new Promise(() => {});
+
+const briefText = readFileSync(opt.brief, "utf8");
+
+const result = await Sentry.startSpan(
+  { op: "review.run", name: `review ${ARM} ${RUN}`, attributes: runAttrs() },
+  async (root) => {
+    runSpan = root;
+    track(root, "run");
+    const p1 = await agentSpan("reviewer", briefText, (span) =>
+      runPass({ parent: span, passName: "reviewer", prompt: briefText, n: 1 }),
+    );
+    passResults.pass1 = p1;
+    if (stopping) return halted();
+    const out = { pass1: p1 };
+    // A failed pass 1 never starts pass 2, whatever its text says.
+    const serious = p1.error ? 0 : seriousFindings(p1.report);
+    root.setAttribute("review.pass1_serious", serious);
+    if (opt.arm === "sibling" && !p1.error && serious > 0 && p1.threadId) {
+      const p2 = await agentSpan("sibling_search", SIBLING_PROMPT, async (span) => {
+        span.setAttribute("sibling.findings_in", serious);
+        const r = await runPass({ parent: span, passName: "sibling_search", prompt: SIBLING_PROMPT, resumeId: p1.threadId, n: 2 });
+        // The run keeps pass 1's conversation id; pass 2's own id is kept here.
+        if (r.threadId) span.setAttribute("review.pass2_session_id", red(r.threadId));
+        return r;
+      });
+      passResults.pass2 = p2;
+      if (stopping) return halted();
+      out.pass2 = p2;
+      root.setAttribute("sibling.sites_checked", (p2.report.match(/siblings?:/gi) || []).length);
+    }
+    out.failed = [out.pass1, out.pass2].some((p) => p && p.error);
+    if (out.failed) root.setStatus({ code: 2, message: "a pass failed" });
+    out.traceId = root.spanContext().traceId;
+    liveSpans.delete(root);
+    return out;
+  },
 );
+
+if (stopping) await halted();
+finished = true;
+writeSummary(result.traceId, passSummary(result.pass1, true), passSummary(result.pass2, false));
 await Sentry.flush(10000);
 if (result.failed) {
   for (const [name, p] of [["pass 1", result.pass1], ["pass 2", result.pass2]]) {
