@@ -13,6 +13,7 @@ import { join, resolve as resolvePath } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { parseArgs } from "node:util";
 import { codexArgs, claudeArgs, claudeUsage, redact, redactArgs, resultText, seriousFindings, spanAttributes } from "./lib/engine.mjs";
+import { createEventLog } from "./lib/event-log.mjs";
 
 const { values: opt } = parseArgs({
   options: {
@@ -47,10 +48,27 @@ try {
 } catch {
   TARGET_REAL = resolvePath(opt.target);
 }
+// An empty --read-dir or --read-file value is refused as empty, before any
+// path is resolved, so it can never stand for the runner's working folder.
+for (const flag of ["read-dir", "read-file"]) {
+  if ((opt[flag] || []).some((v) => v === "")) {
+    console.error(`--${flag} needs a path, got an empty value; stopping before any reviewer starts`);
+    process.exit(2);
+  }
+}
+// Each read path as given (in its absolute form) and as resolved, with its
+// placeholder for span text (READ_PATHS, used by redact).
+const READ_PATHS = [];
+const notePath = (given, real, label) => {
+  for (const p of [resolvePath(given), real]) {
+    if (!READ_PATHS.some((r) => r.path === p)) READ_PATHS.push({ path: p, label });
+  }
+};
 // Extra read-only folders (--read-dir), as resolved real paths with
-// duplicates collapsed. A path that does not exist stops the run here, before
-// Sentry starts or any reviewer runs. Only the Claude engine uses them; Codex's
-// read-only sandbox already reads anywhere, so its command line is unchanged.
+// duplicates collapsed. Each must be an existing folder, else the run stops
+// here, before the lock, Sentry or any reviewer. Only the Claude engine uses
+// them; Codex's read-only sandbox already reads anywhere, so its command line
+// is unchanged.
 const READ_DIRS = [];
 for (const d of opt["read-dir"] || []) {
   let real;
@@ -60,6 +78,11 @@ for (const d of opt["read-dir"] || []) {
     console.error(`--read-dir path cannot be found (${e.code || "error"}); stopping before any reviewer starts`);
     process.exit(2);
   }
+  if (!statSync(real).isDirectory()) {
+    console.error("--read-dir path is not a folder; stopping before any reviewer starts");
+    process.exit(2);
+  }
+  notePath(d, real, "<read-dir>");
   if (!READ_DIRS.includes(real)) READ_DIRS.push(real);
 }
 // Extra read-only files (--read-file), the same way: resolved real paths,
@@ -78,6 +101,7 @@ for (const f of opt["read-file"] || []) {
     console.error("--read-file path is not a regular file; stopping before any reviewer starts");
     process.exit(2);
   }
+  notePath(f, real, "<read-file>");
   if (!READ_FILES.includes(real)) READ_FILES.push(real);
 }
 const CODEX = process.env.CODEX_BIN || "codex";
@@ -87,7 +111,9 @@ const AGENT = "sibling-review";
 
 const SIBLING_PROMPT = `Now search for siblings. For each P0 or P1 finding in your report: name the weakness in general terms, then search the whole change and the code it touches for every other place with the same weakness, or with the same harm by another route. Check each one, and report each real one as its own finding with its own line. Then print your complete final report again in the same output format, keeping your earlier findings, with a "siblings" line added to each P0 and P1 finding that lists the places you checked and what you found.`;
 
-// Redaction: the home folder, the username and the private terms file, if any.
+// Redaction: the home folder, the username, the private terms file, if any,
+// and the extra read paths, which become <read-dir> and <read-file> wherever
+// they are, inside the home folder or not.
 // Only a missing file (or a missing folder on its path) means "no terms". Any
 // other lookup or read error, such as a folder that cannot be entered, stops
 // the run here, before Sentry starts or any reviewer runs.
@@ -116,7 +142,7 @@ let osUser = "";
 try {
   osUser = userInfo().username;
 } catch {}
-const PRIVACY = { home: homedir(), user: osUser, terms };
+const PRIVACY = { home: homedir(), user: osUser, terms, paths: READ_PATHS };
 const red = (s) => redact(typeof s === "string" ? s : String(s ?? ""), PRIVACY);
 // Redact the complete text first, then clip, so a clip never cuts a secret's end marker.
 const clip = (s, n = 4000) => (s && s.length > n ? s.slice(0, n) + `\n[clipped ${s.length - n} chars]` : s || "");
@@ -195,7 +221,8 @@ const failedStart = (error) => ({ code: null, threadId: null, usage: null, toolC
 // The raw event log of one pass. It is opened before the reviewer starts, so
 // a log that cannot be opened stops the pass before anything runs. While the
 // disk is behind, the reviewer's output is paused, so at most one chunk waits
-// in memory. A write error is kept and fails the pass.
+// in memory. Any failed write, the final flush included, fails the pass: the
+// pass waits for the log to close before it settles (lib/event-log.mjs).
 function openEventLog(logFile, label) {
   let fd;
   try {
@@ -204,33 +231,33 @@ function openEventLog(logFile, label) {
     return { error: `${label} event log cannot be opened (${e.code || "error"})` };
   }
   const stream = createWriteStream(null, { fd });
+  const events = createEventLog(stream);
   const log = { error: null, source: null, stopped: false };
-  stream.on("error", (e) => {
-    if (!log.error) log.error = `${label} event log write failed (${e.code || "error"})`;
+  const failed = (e) => {
+    if (!log.error) log.error = `${label} event log write failed (${e?.code || "error"})`;
     log.onError?.();
-  });
+  };
+  stream.on("error", failed);
   stream.on("drain", () => {
     if (log.source && !log.stopped) log.source.resume();
   });
+  // One event line, without its newline.
   log.write = (line) => {
     if (log.error) return;
-    if (!stream.write(line + "\n") && log.source) log.source.pause();
+    if (!events.write(line) && log.source) log.source.pause();
   };
   log.end = (cb) => {
     log.stopped = true;
     log.source?.resume();
-    if (log.error || stream.destroyed) {
-      stream.destroy();
-      cb();
-      return;
-    }
-    stream.end(() => cb());
+    events.end().then(
+      () => cb(),
+      (e) => {
+        failed(e);
+        cb();
+      },
+    );
   };
-  log.abandon = () => {
-    try {
-      closeSync(fd);
-    } catch {}
-  };
+  log.abandon = () => stream.destroy();
   return log;
 }
 
@@ -305,7 +332,7 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
     openChat();
     const rl = createInterface({ input: child.stdout });
     rl.on("line", (line) => {
-      log.write(line + "\n");
+      log.write(line);
       let ev;
       try {
         ev = JSON.parse(line);
@@ -376,12 +403,13 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
       }
       closeChat();
       for (const s of tools.values()) finish(s);
-      // The report must be written after this pass started. The tolerance
-      // covers file systems whose clocks keep whole seconds only.
+      // The report must be written after this pass started. The start is
+      // cut down to its whole second, for file systems that keep whole
+      // seconds only; anything older than that second is refused.
       let report = "";
       let stale = false;
       try {
-        stale = statSync(reportFile).mtimeMs < passStart - 2000;
+        stale = statSync(reportFile).mtimeMs < Math.floor(passStart / 1000) * 1000;
         report = readFileSync(reportFile, "utf8");
       } catch {}
       // A pass succeeds only with a start, exit 0 and a report from this run.
@@ -553,7 +581,7 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
 
     const rl = createInterface({ input: child.stdout });
     rl.on("line", (line) => {
-      log.write(line + "\n");
+      log.write(line);
       let ev;
       try {
         ev = JSON.parse(line);
