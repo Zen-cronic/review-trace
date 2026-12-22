@@ -396,11 +396,12 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
       const report = typeof result?.result === "string" ? result.result : "";
       writeFileSync(reportFile, report);
       if (code !== 0 && stderr) console.error(red(stderr.trim()));
-      // A pass succeeds only with exit 0 and a result event that is not an error.
+      // A pass succeeds only with exit 0 and a result event whose is_error is false.
       let error = null;
       if (code !== 0) error = `claude exit ${code}`;
       else if (!result) error = "claude ended without a result event";
       else if (result.is_error === true) error = `claude result error (${result.subtype || "unknown"})`;
+      else if (result.is_error !== false) error = "claude result without is_error false";
       let usage = null;
       if (result?.usage) usage = claudeUsage(result.usage);
       else {
