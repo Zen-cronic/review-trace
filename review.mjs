@@ -9,7 +9,7 @@ import * as Sentry from "@sentry/node";
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync, mkdirSync, rmSync, createWriteStream, openSync, statSync, realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { join, resolve as resolvePath } from "node:path";
+import { join, normalize as normalizePath, resolve as resolvePath } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { parseArgs } from "node:util";
 import { codexArgs, claudeArgs, claudeUsage, redact, redactArgs, resultText, seriousFindings, spanAttributes } from "./lib/engine.mjs";
@@ -57,12 +57,19 @@ for (const flag of ["read-dir", "read-file"]) {
     process.exit(2);
   }
 }
-// Each read path as given (in its absolute form) and as resolved, with its
-// placeholder for span text (READ_PATHS, used by redact).
+// Each read path with its placeholder for span text (READ_PATHS, used by
+// redact), in four spellings: exactly as given, normalized (so ./notes/x.md
+// also matches as notes/x.md), absolute and resolved. A given or normalized
+// spelling under 3 characters without its final slashes (".", "..", "/") is
+// not used, so it cannot match ordinary text; the absolute and resolved
+// forms always are.
 const READ_PATHS = [];
 const notePath = (given, real, label) => {
-  for (const p of [resolvePath(given), real]) {
-    if (!READ_PATHS.some((r) => r.path === p)) READ_PATHS.push({ path: p, label });
+  const short = (p) => p.replace(/\/+$/, "").length < 3;
+  const normal = normalizePath(given).replace(/^(?:\.\/)+/, "");
+  const spellings = [short(given) ? null : given, short(normal) ? null : normal, resolvePath(given), real];
+  for (const p of spellings) {
+    if (p && !READ_PATHS.some((r) => r.path === p)) READ_PATHS.push({ path: p, label });
   }
 };
 // Extra read-only folders (--read-dir), as resolved real paths with
