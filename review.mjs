@@ -7,7 +7,7 @@
 // is put on a span.
 import * as Sentry from "@sentry/node";
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync, mkdirSync, rmSync, createWriteStream, openSync, closeSync, statSync, realpathSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, rmSync, createWriteStream, openSync, closeSync, statSync, fstatSync, realpathSync, renameSync, linkSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { join, resolve as resolvePath } from "node:path";
 import { homedir, userInfo } from "node:os";
@@ -152,32 +152,141 @@ const safeArgs = (args, n) => clip(redactArgs(args, PRIVACY), n);
 
 // One run at a time per output folder: the lock file is created with an
 // exclusive create, so of two runs on one folder only the first gets it. The
-// second stops here, before Sentry starts or any reviewer runs. The lock goes
-// when this process exits. A lock left by a killed run stays until removed.
+// second stops here, before Sentry starts or any reviewer runs. The lock holds
+// the pid of the run that made it. A lock whose pid is no longer running (a
+// run killed outright) is removed with one line on stderr and this run goes
+// on; an empty or unreadable lock counts as held. On exit a run removes the
+// lock only if it is still the file this run created.
 mkdirSync(OUT, { recursive: true });
 const LOCK = join(OUT, "review.lock");
-try {
+const LOCK_TEXT = `${process.pid}\n`;
+let lockId = null; // dev and inode of the lock this run created
+let lockReleased = false;
+const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino;
+
+function createLock() {
   const fd = openSync(LOCK, "wx");
-  writeFileSync(fd, `${process.pid}\n`);
-  closeSync(fd);
-} catch (e) {
-  if (e.code === "EEXIST") {
-    console.error(`another run is using this --out folder (${LOCK} exists); stopping before any reviewer starts. If no run is active, remove that file.`);
-  } else {
-    console.error(`cannot lock the --out folder (${e.code || "error"}); stopping before any reviewer starts`);
+  try {
+    writeFileSync(fd, LOCK_TEXT);
+    lockId = fstatSync(fd, { bigint: true });
+  } catch (e) {
+    // A lock this run made but could not fill would look held forever.
+    try {
+      rmSync(LOCK, { force: true });
+    } catch {}
+    throw e;
+  } finally {
+    closeSync(fd);
   }
-  process.exit(3);
+}
+
+const pidRunning = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code !== "ESRCH";
+  }
+};
+
+// Removes the lock if it names a pid that is not running. The lock is moved
+// aside first and checked to be the same file, so a lock another run created
+// in the meantime is put back, not removed.
+function removeStaleLock() {
+  let before;
+  let pid;
+  try {
+    before = statSync(LOCK, { bigint: true });
+    const m = /^\s*(\d+)\s*$/.exec(readFileSync(LOCK, "utf8"));
+    if (!m) return false;
+    pid = Number(m[1]);
+  } catch {
+    return false;
+  }
+  if (!(pid > 0) || pid === process.pid || pidRunning(pid)) return false;
+  const aside = `${LOCK}.stale-${process.pid}`;
+  try {
+    renameSync(LOCK, aside);
+  } catch {
+    return false;
+  }
+  let moved = null;
+  try {
+    moved = statSync(aside, { bigint: true });
+  } catch {}
+  if (!moved || !sameFile(moved, before)) {
+    try {
+      linkSync(aside, LOCK);
+    } catch {}
+    try {
+      rmSync(aside, { force: true });
+    } catch {}
+    return false;
+  }
+  try {
+    rmSync(aside, { force: true });
+  } catch {}
+  console.error(`removed a stale review.lock left by process ${pid}, which is no longer running`);
+  return true;
+}
+
+for (let attempt = 0; ; attempt++) {
+  try {
+    createLock();
+    break;
+  } catch (e) {
+    if (e.code === "EEXIST" && attempt === 0 && removeStaleLock()) continue;
+    if (e.code === "EEXIST") {
+      console.error(`another run is using this --out folder (${LOCK} exists); stopping before any reviewer starts. If no run is active, remove that file.`);
+    } else {
+      console.error(`cannot lock the --out folder (${e.code || "error"}); stopping before any reviewer starts`);
+    }
+    process.exit(3);
+  }
 }
 const releaseLock = () => {
+  if (lockReleased || !lockId) return;
+  lockReleased = true;
   try {
+    if (!sameFile(statSync(LOCK, { bigint: true }), lockId)) return;
+    if (readFileSync(LOCK, "utf8") !== LOCK_TEXT) return;
     rmSync(LOCK, { force: true });
   } catch {}
 };
 process.on("exit", releaseLock);
-for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+
+// On SIGINT, SIGTERM or SIGHUP the reviewer gets the same signal, and SIGKILL
+// if it is still running 5 s later (or at once on a second signal). The lock
+// stays until the reviewer has exited; then it goes and the run exits
+// non-zero, with no further pass.
+let activeChild = null;
+const childRunning = (c) => Boolean(c) && c.pid !== undefined && c.exitCode === null && c.signalCode === null;
+const SIGNAL_NUMBERS = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 };
+let stopping = null;
+for (const sig of Object.keys(SIGNAL_NUMBERS)) {
   process.on(sig, () => {
-    releaseLock();
-    process.exit(128 + ({ SIGINT: 2, SIGTERM: 15, SIGHUP: 1 })[sig]);
+    const child = activeChild;
+    if (stopping) {
+      if (childRunning(child)) child.kill("SIGKILL");
+      return;
+    }
+    stopping = sig;
+    const stop = () => {
+      releaseLock();
+      process.exit(128 + SIGNAL_NUMBERS[sig]);
+    };
+    if (!childRunning(child)) {
+      stop();
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (childRunning(child)) child.kill("SIGKILL");
+    }, 5000);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      stop();
+    });
+    child.kill(sig);
   });
 }
 
@@ -265,7 +374,12 @@ function openEventLog(logFile, label) {
 // in an argument) comes back as an error, like a reviewer that cannot start.
 function startChild(bin, args, options, label) {
   try {
-    return { child: spawn(bin, args, options) };
+    const child = spawn(bin, args, options);
+    activeChild = child;
+    child.once("exit", () => {
+      if (activeChild === child) activeChild = null;
+    });
+    return { child };
   } catch (e) {
     return { error: `${label} failed to start (${e.code || "error"})` };
   }
