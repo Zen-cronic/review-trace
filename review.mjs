@@ -315,6 +315,10 @@ function stopChild(child) {
   child.kill("SIGTERM");
 }
 
+// Event lines from a reviewer's stdout. A CR at the end of one chunk and its
+// LF at the start of a later one, however late, make one line break.
+const eventLines = (stdout) => createInterface({ input: stdout, crlfDelay: Infinity });
+
 // Starts a reviewer. A spawn that throws (an argument list too long, a NUL
 // in an argument) comes back as an error, like a reviewer that cannot start.
 function startChild(bin, args, options, label) {
@@ -389,7 +393,7 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
     };
 
     openChat();
-    const rl = createInterface({ input: child.stdout });
+    const rl = eventLines(child.stdout);
     rl.on("line", (line) => {
       log.write(line);
       let ev;
@@ -638,7 +642,7 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
       endOpen();
     };
 
-    const rl = createInterface({ input: child.stdout });
+    const rl = eventLines(child.stdout);
     rl.on("line", (line) => {
       log.write(line);
       let ev;
