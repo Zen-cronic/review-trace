@@ -28,7 +28,7 @@ Spans follow Sentry's AI agent conventions (`gen_ai.*`), so they show in Sentry'
 
 ## Run it
 
-Needs Node 22 or later, the Codex CLI signed in, and a Sentry project with tracing.
+Needs Node 22 or later, the Codex CLI or Claude Code signed in (whichever engine you use), and a Sentry project with tracing.
 
 ```sh
 npm install
