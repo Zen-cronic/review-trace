@@ -7,9 +7,9 @@
 // is put on a span.
 import * as Sentry from "@sentry/node";
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync, mkdirSync, existsSync, createWriteStream } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, rmSync, createWriteStream } from "node:fs";
 import { createInterface } from "node:readline";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { parseArgs } from "node:util";
 import { codexArgs, claudeArgs, redact, redactArgs, resultText, seriousFindings, spanAttributes } from "./lib/engine.mjs";
@@ -33,6 +33,9 @@ const DEFAULT_MODEL = { codex: "gpt-6.3-astra", claude: "claude-opus-5-5" };
 if (!Object.hasOwn(DEFAULT_MODEL, opt.engine)) throw new Error(`--engine must be codex or claude, got ${opt.engine}`);
 
 const ENGINE = opt.engine;
+// One absolute output folder, so the runner and a reviewer started in the
+// target folder address the same report file.
+const OUT = resolvePath(opt.out);
 const CODEX = process.env.CODEX_BIN || "codex";
 const CLAUDE = process.env.CLAUDE_BIN || "claude";
 const MODEL = opt.model || DEFAULT_MODEL[ENGINE];
@@ -41,12 +44,19 @@ const AGENT = "sibling-review";
 const SIBLING_PROMPT = `Now search for siblings. For each P0 or P1 finding in your report: name the weakness in general terms, then search the whole change and the code it touches for every other place with the same weakness, or with the same harm by another route. Check each one, and report each real one as its own finding with its own line. Then print your complete final report again in the same output format, keeping your earlier findings, with a "siblings" line added to each P0 and P1 finding that lists the places you checked and what you found.`;
 
 // Redaction: the home folder, the username and the private terms file, if any.
-// An absent terms file is fine. A terms file that exists but cannot be read
-// stops the run here, before any reviewer starts or anything is sent.
+// Only a missing file (or a missing folder on its path) means "no terms". Any
+// other lookup or read error, such as a folder that cannot be entered, stops
+// the run here, before Sentry starts or any reviewer runs.
 function loadPrivateTerms() {
   const file = join(homedir(), ".config", "agent-harness", "private-terms.txt");
-  if (!existsSync(file)) return [];
-  return readFileSync(file, "utf8")
+  let body;
+  try {
+    body = readFileSync(file, "utf8");
+  } catch (e) {
+    if (e.code === "ENOENT") return [];
+    throw e;
+  }
+  return body
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith("#"));
@@ -78,7 +88,7 @@ Sentry.init({
   debug: Boolean(process.env.SENTRY_DEBUG),
 });
 
-mkdirSync(opt.out, { recursive: true });
+mkdirSync(OUT, { recursive: true });
 
 const text = (role, content, n) => JSON.stringify([{ role, parts: [{ type: "text", content: safe(content, n) }] }]);
 
@@ -109,7 +119,14 @@ function learnConversation(id) {
 
 // Run one Codex pass and mirror its event stream into spans under parent.
 function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
+    // Success needs a report written by this run, so an old one goes first.
+    try {
+      rmSync(reportFile, { force: true });
+    } catch (e) {
+      resolve({ code: null, threadId: null, usage: null, toolCount: 0, report: "", costUsd: null, error: `cannot remove the old report (${e.code || "error"})` });
+      return;
+    }
     const child = spawn(CODEX, [...args, "--json", "-o", reportFile, prompt], {
       cwd: opt.target,
       stdio: ["ignore", "pipe", "pipe"],
@@ -199,8 +216,17 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
       if (ev.type === "turn.completed") lastUsage = ev.usage;
     });
     child.stderr.on("data", () => {});
-    child.on("error", reject);
-    child.on("close", (code) => {
+    let settled = false;
+    let startError = null;
+    // A reviewer that cannot start is a failed pass like any other.
+    child.on("error", (e) => {
+      startError = `codex failed to start (${e.code || "error"})`;
+      if (child.pid === undefined) done(null);
+    });
+    child.on("close", (code) => done(code));
+    function done(code) {
+      if (settled) return;
+      settled = true;
       // Codex reports tokens per turn, not per request, so they go on the last model span.
       const target = chat || lastChat;
       if (target && lastUsage) {
@@ -217,12 +243,13 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile }) {
       try {
         report = readFileSync(reportFile, "utf8");
       } catch {}
-      // A pass succeeds only with exit 0 and a report.
+      // A pass succeeds only with a start, exit 0 and a report from this run.
       let error = null;
-      if (code !== 0) error = `codex exit ${code}`;
+      if (startError) error = startError;
+      else if (code !== 0) error = `codex exit ${code}`;
       else if (!report.trim()) error = "codex wrote no report";
       log.end(() => resolve({ code, threadId, usage: lastUsage, toolCount, report, costUsd: null, error }));
-    });
+    }
   });
 }
 
@@ -247,7 +274,7 @@ const claudeUsage = (u) => {
 // Run one Claude Code pass. Each event line is handled once as it arrives;
 // the full raw stream goes to the log file only.
 function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
     const child = spawn(CLAUDE, args, { cwd: opt.target, stdio: ["pipe", "pipe", "pipe"] });
     child.stdin.on("error", () => {});
     child.stdin.end(prompt);
@@ -263,12 +290,18 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
     let toolCount = 0;
     let stderr = "";
 
-    // A response is complete at its last assistant event, so the chat span
-    // ends then, not when a tool result arrives later.
+    // A response is complete at its last assistant event, so the chat span's
+    // end time is that event, not a later tool result. The spans themselves
+    // end with the pass, after the usage is reconciled with the result.
     const endOpen = () => {
-      if (!open) return;
-      finish(open.span, open.lastAt);
       open = null;
+    };
+    const finishChats = () => {
+      for (const c of chats.values()) {
+        if (c.ended) continue;
+        c.ended = true;
+        finish(c.span, c.lastAt);
+      }
     };
 
     const onAssistant = (msg, now) => {
@@ -294,7 +327,7 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
             },
           }),
         );
-        chat = { span, usage: claudeUsage(null), lastAt: now };
+        chat = { span, usage: claudeUsage(null), lastAt: now, ended: false };
         chats.set(id, chat);
         open = chat;
         setClaudeUsage(span, chat.usage);
@@ -346,17 +379,25 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
       idleSince = now;
     };
 
-    // The result event's usage is the CLI's own total. Any shortfall against
-    // the chat spans' sum goes on the pass's last chat span, so the spans add
-    // up to the CLI's totals.
+    // The result event's usage is the CLI's own total. Each category (input,
+    // cache read, cache write, output) is reconciled to it in both directions:
+    // a shortfall goes on the pass's last chat span, an excess comes off the
+    // chat spans from the last one back, never below zero.
     const onResult = (ev) => {
       result = ev;
-      if (open && ev.usage) {
+      const list = [...chats.values()];
+      if (list.length && ev.usage) {
         const totals = claudeUsage(ev.usage);
-        const sums = claudeUsage(null);
-        for (const c of chats.values()) for (const k of Object.keys(sums)) sums[k] += c.usage[k];
-        for (const k of Object.keys(sums)) open.usage[k] += Math.max(0, totals[k] - sums[k]);
-        setClaudeUsage(open.span, open.usage);
+        for (const k of Object.keys(totals)) {
+          let diff = totals[k] - list.reduce((n, c) => n + c.usage[k], 0);
+          if (diff > 0) list[list.length - 1].usage[k] += diff;
+          for (let i = list.length - 1; diff < 0 && i >= 0; i--) {
+            const take = Math.min(list[i].usage[k], -diff);
+            list[i].usage[k] -= take;
+            diff += take;
+          }
+        }
+        for (const c of list) setClaudeUsage(c.span, c.usage);
       }
       endOpen();
     };
@@ -385,9 +426,19 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
     child.stderr.on("data", (d) => {
       stderr = (stderr + d).slice(-4000);
     });
-    child.on("error", reject);
-    child.on("close", (code) => {
+    let settled = false;
+    let startError = null;
+    // A reviewer that cannot start is a failed pass like any other.
+    child.on("error", (e) => {
+      startError = `claude failed to start (${e.code || "error"})`;
+      if (child.pid === undefined) done(null);
+    });
+    child.on("close", (code) => done(code));
+    function done(code) {
+      if (settled) return;
+      settled = true;
       endOpen();
+      finishChats();
       for (const span of tools.values()) {
         span.setStatus({ code: 2, message: "no tool result" });
         finish(span);
@@ -398,7 +449,8 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
       if (code !== 0 && stderr) console.error(red(stderr.trim()));
       // A pass succeeds only with exit 0 and a result event whose is_error is false.
       let error = null;
-      if (code !== 0) error = `claude exit ${code}`;
+      if (startError) error = startError;
+      else if (code !== 0) error = `claude exit ${code}`;
       else if (!result) error = "claude ended without a result event";
       else if (result.is_error === true) error = `claude result error (${result.subtype || "unknown"})`;
       else if (result.is_error !== false) error = "claude result without is_error false";
@@ -410,7 +462,7 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile }) {
       }
       const costUsd = typeof result?.total_cost_usd === "number" ? result.total_cost_usd : null;
       log.end(() => resolve({ code, threadId: sessionId, usage, toolCount, report, costUsd, error }));
-    });
+    }
   });
 }
 
@@ -449,7 +501,7 @@ async function agentSpan(passName, prompt, fn) {
 
 // Run one pass with the chosen engine. Prompts and report files are the same for both.
 function runPass({ parent, passName, prompt, resumeId, n }) {
-  const files = { logFile: join(opt.out, `pass${n}.jsonl`), reportFile: join(opt.out, `pass${n}.md`) };
+  const files = { logFile: join(OUT, `pass${n}.jsonl`), reportFile: join(OUT, `pass${n}.md`) };
   if (ENGINE === "claude") {
     return claudePass({ parent, passName, prompt, args: claudeArgs({ model: MODEL, resumeId }), ...files });
   }
@@ -506,7 +558,7 @@ const passSummary = (p, withThread) =>
   };
 
 writeFileSync(
-  join(opt.out, "summary.json"),
+  join(OUT, "summary.json"),
   JSON.stringify(
     {
       arm: opt.arm,
