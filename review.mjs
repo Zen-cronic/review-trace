@@ -192,16 +192,28 @@ if (!lock) {
   console.error(`another run is using this --out folder (${LOCK} exists); stopping before any reviewer starts. If no run is active, remove that file.`);
   process.exit(3);
 }
-const releaseLock = () => lock.release();
+// keepLock is set when a stopped run cannot be sure its last writes to the
+// --out folder have landed; the lock then stays until this process has ended
+// and the next run removes it as stale.
+let keepLock = false;
+const releaseLock = () => {
+  if (!keepLock) lock.release();
+};
 process.on("exit", releaseLock);
 
 // On SIGINT, SIGTERM or SIGHUP the reviewer gets the same signal, and SIGKILL
-// if it is still running 5 s later (or at once on a second signal). The lock
-// stays until the reviewer has exited; then it goes, no further pass starts,
-// the open spans end marked with the signal, summary.json says which pass was
-// interrupted, Sentry gets up to 2 s to send it all (finishInterrupted), and
-// the run exits 128 + the signal number. The first signal decides all of
-// that; a later one only kills the reviewer.
+// if it is still running 5 s later (or at once on a second signal). From the
+// first signal on, the stopped pass writes nothing more to the --out folder:
+// its event log takes no more lines and is closed, and a late 'close' or line
+// from the reviewer's pipes is ignored. Once the reviewer has exited (its
+// pipes are not waited for), no further pass starts, the open spans end
+// marked with the signal, summary.json says which pass was interrupted, and
+// only then does the lock go; nothing in the --out folder is written after
+// that. Sentry then gets up to 2 s to send it all (finishInterrupted), and
+// the run exits 128 + the signal number. The whole stop fits in about 8 s:
+// lock removal waits at most 0.5 s for a guard and the send gets what is left
+// of the 8 s, never more than 2 s. The first signal decides all of that; a
+// later one only kills the reviewer.
 let activeChild = null;
 const childRunning = (c) => Boolean(c) && c.pid !== undefined && c.exitCode === null && c.signalCode === null;
 const SIGNAL_NUMBERS = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 };
@@ -214,11 +226,12 @@ for (const sig of Object.keys(SIGNAL_NUMBERS)) {
       return;
     }
     stopping = sig;
+    const stopStart = performance.now();
+    const logsClosed = sealEventLogs();
     const stop = (reviewer) => {
-      releaseLock();
       let finishing;
       try {
-        finishing = finishInterrupted(sig, reviewer);
+        finishing = finishInterrupted(sig, reviewer, stopStart, logsClosed);
       } catch {
         finishing = Promise.resolve();
       }
@@ -283,6 +296,8 @@ const failedStart = (error) => ({ code: null, threadId: null, usage: null, toolC
 // disk is behind, the reviewer's output is paused, so at most one chunk waits
 // in memory. Any failed write, the final flush included, fails the pass: the
 // pass waits for the log to close before it settles (lib/event-log.mjs).
+// openLogs holds every log not yet closed, so a stop signal can seal them.
+const openLogs = new Set();
 function openEventLog(logFile, label) {
   let fd;
   try {
@@ -293,6 +308,8 @@ function openEventLog(logFile, label) {
   const stream = createWriteStream(null, { fd });
   const events = createEventLog(stream);
   const log = { error: null, source: null, stopped: false };
+  openLogs.add(log);
+  stream.once("close", () => openLogs.delete(log));
   // On a failed write the reviewer's output is resumed (lines are no longer
   // written, so nothing piles up) and the pass stops the reviewer.
   const failed = (e) => {
@@ -322,8 +339,21 @@ function openEventLog(logFile, label) {
     );
   };
   log.abandon = () => stream.destroy();
+  // On a stop signal: no more lines; what is already queued is written and
+  // the file closed. Resolves once it has closed, whether or not that failed.
+  log.seal = () => {
+    log.stopped = true;
+    log.source?.resume();
+    return events.end().then(
+      () => {},
+      () => {},
+    );
+  };
   return log;
 }
+
+// Seals every open event log (see log.seal). Resolves once all have closed.
+const sealEventLogs = () => Promise.all([...openLogs].map((log) => log.seal()));
 
 // Stops a reviewer whose pass has failed: SIGTERM now, SIGKILL if it is
 // still running 5 s later, so a reviewer that ignores SIGTERM can't hold the
@@ -442,6 +472,8 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile, progre
     openChat();
     const rl = eventLines(child.stdout);
     rl.on("line", (line) => {
+      // After a stop signal the pass records nothing more.
+      if (stopping) return;
       log.write(line);
       let ev;
       try {
@@ -504,6 +536,9 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile, progre
     function done(code) {
       if (settled) return;
       settled = true;
+      // After a stop signal the pass is over: a late 'close' writes nothing
+      // to the --out folder; finishInterrupted reports the pass instead.
+      if (stopping) return;
       // Codex reports tokens per turn, not per request, so they go on the last model span.
       const target = chat || lastChat;
       if (target && lastUsage) {
@@ -699,6 +734,8 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile, progr
 
     const rl = eventLines(child.stdout);
     rl.on("line", (line) => {
+      // After a stop signal the pass records nothing more.
+      if (stopping) return;
       log.write(line);
       let ev;
       try {
@@ -734,6 +771,9 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile, progr
     function done(code) {
       if (settled) return;
       settled = true;
+      // After a stop signal the pass is over: a late 'close' writes nothing
+      // to the --out folder; finishInterrupted reports the pass instead.
+      if (stopping) return;
       endOpen();
       finishChats();
       for (const span of tools.values()) {
@@ -844,15 +884,33 @@ const passSummary = (p, withThread) =>
 const writeSummary = (traceId, pass1, pass2, extra = {}) =>
   writeFileSync(join(OUT, "summary.json"), JSON.stringify({ arm: opt.arm, run: opt.run, engine: ENGINE, traceId, ...extra, pass1, pass2 }, null, 2));
 
-// After a stop signal, once the reviewer has exited: every span still open
-// (tool and chat spans first, then the agent span, then review.run) ends with
-// an error status and review.interrupted set to the signal's name.
-// summary.json keeps the passes that ended and marks the one that was running
-// as interrupted; no pass after it is listed. Sentry then gets at most 2 s to
-// send it all, and none when it is not configured. A signal that comes after
-// the run wrote its own summary.json only waits for the send.
+// After a stop signal, once the reviewer has exited (its pipes are not
+// waited for, and are closed here): every span still open (tool and chat spans
+// first, then the agent span, then review.run) ends with an error status and
+// review.interrupted set to the signal's name. summary.json keeps the passes
+// that ended and marks the one that was running as interrupted; no pass after
+// it is listed. Then the lock goes, waiting at most 0.5 s for a guard; if the
+// event logs did not close in time, the lock stays until this process ends.
+// Nothing in the --out folder is written after that. Sentry then gets the
+// rest of the 8 s stop budget, at most 2 s, and none when it is not
+// configured. A signal that comes after the run wrote its own summary.json
+// only removes the lock and waits for the send.
+const STOP_BUDGET_MS = 8000;
 const INTERRUPT_FLUSH_MS = 2000;
-async function finishInterrupted(sig, reviewer) {
+const STOP_GUARD_WAIT_MS = 500;
+const STOP_LOG_WAIT_MS = 500;
+const settlesWithin = (promise, ms) =>
+  new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    promise.then(() => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+async function finishInterrupted(sig, reviewer, stopStart, logsClosed) {
+  reviewer?.stdout?.destroy();
+  reviewer?.stderr?.destroy();
+  const logsDone = await settlesWithin(logsClosed, STOP_LOG_WAIT_MS);
   if (!finished) {
     const order = { step: 0, agent: 1, run: 2 };
     const open = [...liveSpans].sort((a, b) => order[a[1]] - order[b[1]]);
@@ -887,9 +945,19 @@ async function finishInterrupted(sig, reviewer) {
     }
     console.error(`stopped by ${sig} ${opt.arm} ${opt.run} trace ${traceId}`);
   }
+  if (logsDone) {
+    try {
+      lock.release({ waitMs: STOP_GUARD_WAIT_MS });
+    } catch {}
+  } else {
+    keepLock = true;
+    console.error("the event log did not close in time; review.lock stays until this run has ended");
+  }
   if (!Sentry.getClient()?.getDsn()) return;
+  const flushMs = Math.min(INTERRUPT_FLUSH_MS, STOP_BUDGET_MS - (performance.now() - stopStart));
+  if (flushMs <= 0) return;
   let timer;
-  await Promise.race([Sentry.flush(INTERRUPT_FLUSH_MS).catch(() => {}), new Promise((r) => (timer = setTimeout(r, INTERRUPT_FLUSH_MS)))]);
+  await Promise.race([Sentry.flush(flushMs).catch(() => {}), new Promise((r) => (timer = setTimeout(r, flushMs)))]);
   clearTimeout(timer);
 }
 
