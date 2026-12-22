@@ -7,7 +7,7 @@
 // is put on a span.
 import * as Sentry from "@sentry/node";
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync, mkdirSync, rmSync, createWriteStream, openSync, closeSync, statSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, rmSync, createWriteStream, openSync, closeSync, statSync, realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { join, resolve as resolvePath } from "node:path";
 import { homedir, userInfo } from "node:os";
@@ -36,6 +36,15 @@ const ENGINE = opt.engine;
 // One absolute output folder, so the runner and a reviewer started in the
 // target folder address the same report file.
 const OUT = resolvePath(opt.out);
+// The target with symlinks resolved: the Claude sandbox denies writes to
+// this exact path. A target that does not exist keeps its absolute form, and
+// the reviewer's start then fails as a recorded pass.
+let TARGET_REAL;
+try {
+  TARGET_REAL = realpathSync(opt.target);
+} catch {
+  TARGET_REAL = resolvePath(opt.target);
+}
 const CODEX = process.env.CODEX_BIN || "codex";
 const CLAUDE = process.env.CLAUDE_BIN || "claude";
 const MODEL = opt.model || DEFAULT_MODEL[ENGINE];
@@ -616,7 +625,7 @@ async function agentSpan(passName, prompt, fn) {
 function runPass({ parent, passName, prompt, resumeId, n }) {
   const files = { logFile: join(OUT, `pass${n}.jsonl`), reportFile: join(OUT, `pass${n}.md`) };
   if (ENGINE === "claude") {
-    return claudePass({ parent, passName, prompt, args: claudeArgs({ model: MODEL, resumeId }), ...files });
+    return claudePass({ parent, passName, prompt, args: claudeArgs({ target: TARGET_REAL, model: MODEL, resumeId }), ...files });
   }
   return codexPass({
     parent,
