@@ -606,10 +606,13 @@ test("H4 (DERIVED): the '@example.org' term on its own, outside an address, is s
 // H5: an event-log failure while the reviewer's output is paused never hangs
 
 for (const engine of ["claude", "codex"]) {
-  test(`H5: a ${engine} reviewer that prints a large burst and ignores SIGTERM, with an event log that fails, ends as a failed pass within 8 s`, async () => {
+  test(`H5/I5: a ${engine} reviewer that prints a large burst, ignores SIGTERM and stays alive past the 5 s deadline, with an event log that fails, is killed and ends as a failed pass within 8 s`, async () => {
     const ctx = makeHome();
     const burst = { __burst: { lines: 96, kb: 64 } };
-    const events = engine === "claude" ? [claudeInit(ctx), burst, claudeResult()] : [...codexStart, burst, codexMessage("## Findings\n\nNone.\n"), codexDone];
+    // I5: after its burst the fake sleeps 30 s and ignores SIGTERM, so only
+    // the runner's SIGKILL can end it inside the 8 s bound.
+    const stay = { __sleep: 30000 };
+    const events = engine === "claude" ? [claudeInit(ctx), burst, stay, claudeResult()] : [...codexStart, burst, stay, codexMessage("## Findings\n\nNone.\n"), codexDone];
     const fx = writeStream(ctx, "h5.jsonl", events);
     const bin = writeFake(ctx, engine, [{ fixture: fx, exitCode: 0 }], { onSignal: "ignore" });
     // 64 blocks is far below one 64 KiB event, so the event log fails at once.
@@ -624,6 +627,7 @@ for (const engine of ["claude", "codex"]) {
     assert.ok(r.summary && summaryErrors(r.summary).length >= 1, `no error in summary.json: ${JSON.stringify(r.summary).slice(0, 200)}`);
     assert.equal(fakeAlive, false, "the reviewer that ignored SIGTERM is still running after the run ended");
     assert.ok(readJsonl(ctx.signalLog).some((s) => s.signal === "SIGTERM"), "the reviewer was never sent SIGTERM");
+    assert.equal(records(ctx, "end").length, 0, "the reviewer reached its end, so it was never killed");
   });
 }
 
