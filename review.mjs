@@ -12,7 +12,7 @@ import { createInterface } from "node:readline";
 import { join, resolve as resolvePath } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { parseArgs } from "node:util";
-import { codexArgs, claudeArgs, redact, redactArgs, resultText, seriousFindings, spanAttributes } from "./lib/engine.mjs";
+import { codexArgs, claudeArgs, claudeUsage, redact, redactArgs, resultText, seriousFindings, spanAttributes } from "./lib/engine.mjs";
 
 const { values: opt } = parseArgs({
   options: {
@@ -263,12 +263,6 @@ const setClaudeUsage = (span, u) => {
   span.setAttribute("gen_ai.usage.input_tokens.cache_write", u.cacheWrite);
   span.setAttribute("gen_ai.usage.output_tokens", u.output);
   span.setAttribute("gen_ai.usage.total_tokens", input + u.output);
-};
-const USAGE_KEYS = { input: "input_tokens", cacheRead: "cache_read_input_tokens", cacheWrite: "cache_creation_input_tokens", output: "output_tokens" };
-const claudeUsage = (u) => {
-  const out = {};
-  for (const [k, field] of Object.entries(USAGE_KEYS)) out[k] = Number(u?.[field]) || 0;
-  return out;
 };
 
 // Run one Claude Code pass. Each event line is handled once as it arrives;
