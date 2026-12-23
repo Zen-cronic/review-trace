@@ -441,15 +441,36 @@ const N67_CASES = [
   ["N7 (DERIVED)", "an email-named read-dir after a hidden 'senior.' is still no match inside the longer address (L2 unchanged)", { terms: ["senior."], paths: [{ path: ADDR, label: DIR }] }, `mail senior.${ADDR} now`, "mail <email> now"],
 ];
 
-const shownKey = (s) => String(s).replaceAll(KEY, "[key]").replaceAll(PEM_BODY, "[body]").replaceAll(at, "@").replaceAll("\n", " ");
+// N7 for key shapes: a hidden neighbour before a key is no boundary failure.
+const LETTERS = "abcdefghijkl" + "mnopqrstuvwx";
+const SK = ["sk", LETTERS].join("-");
+const TOKENS = [
+  ["ghp_", ["ghp", "A1b2C3d4E5f6G7h8I9j0" + "M2l2M3n4O5p6Q7r8"].join("_")],
+  ["AKIA", ["AK", "IA", "ABCDEFGH", "IJKLMNOP"].join("")],
+  ["xoxb-", ["xoxb", "123456789012", "abcdef" + "ABCDEF123456"].join("-")],
+];
+N67_CASES.push(
+  ["N7", "a key right after a term", { terms: ["Blue Orchid"] }, `Blue Orchid${SK}`, "<private><redacted>"],
+  ["N7", "24 letters after 'task-' are no key (unchanged)", { terms: ["Orchid"] }, `see ta${SK} now`, `see ta${SK} now`],
+  ["N7 (DERIVED)", "a key right after an address", {}, `mail ${ADDR}${SK} now`, "mail <redacted> now"],
+  ["N7 (DERIVED)", "a key after a term and one visible letter (unchanged)", { terms: ["Orchid"] }, `Orchids${SK} now`, `<private>s${SK} now`],
+  ["N7 (DERIVED)", "a chain where a key counts only once the home path before it does (a term covers the key's first letters)", { terms: [SK.slice(0, 5)] }, `see /home/dev${SK} now`, "see ~<redacted> now"],
+  ["N7 (DERIVED)", "a chain of term, username and key", { terms: ["Orchid", SK.slice(0, 5)] }, `Orchiddev${SK} now`, "<private><user><redacted> now"],
+  ...TOKENS.flatMap(([name, token]) => [
+    ["N7 (DERIVED)", `a token starting ${name}, right after a term`, { terms: ["Orchid"] }, `Orchid${token} now`, "<private><redacted> now"],
+    ["N7 (DERIVED)", `a token starting ${name}, glued to a visible word (unchanged)`, {}, `see ta${token} now`, `see ta${token} now`],
+  ]),
+);
+
+const shownKey = (s) => TOKENS.reduce((o, [name, token]) => o.replaceAll(token, `[${name} token]`), String(s).replaceAll(SK, "sk-[24 letters]")).replaceAll(KEY, "[key]").replaceAll(PEM_BODY, "[body]").replaceAll(at, "@");
 
 for (const [id, what, extra, text, exact] of N67_CASES) {
   const opts = { ...OPTS, ...extra };
-  test(`${id}: ${what}: redact() gives '${shownKey(exact)}'`, () => {
+  test(`${id}: ${what}: redact() gives '${shownKey(exact).replaceAll("\n", " ")}'`, () => {
     const out = redact(text, opts);
     assert.ok(out === exact, `got: ${shown(shownKey(out))}`);
   });
-  test(`${id}: ${what}: redactArgs() gives '${shownKey(exact)}'`, () => {
+  test(`${id}: ${what}: redactArgs() gives '${shownKey(exact).replaceAll("\n", " ")}'`, () => {
     const args = redactArgs({ command: text }, opts);
     const out = (typeof args === "string" ? JSON.parse(args) : args).command;
     assert.ok(out === exact, `got: ${shown(shownKey(out))}`);
@@ -476,15 +497,16 @@ test("N7 (DERIVED): a chain of 8,000 touching read paths that ends in a term is 
 //   key        an sk- shape, or the value of an API_KEY=value inside a line
 // A read path or home path must not be followed by a word character, nor a
 // username followed or preceded by one, unless that character is covered by
-// another match (N7). Two matches that would each count only because of the
+// another match (N7). The same goes for a word character before an sk- key.
+// "-" and "_" count as word characters here, except "-" before a key. Two matches that would each count only because of the
 // other are left out: starting from what is settled, neither is ever found.
 // Where the written rules leave it open whether something is a match (say a
-// path followed by "-"), the text is thrown away rather than judged.
+// path followed by "."), the text is thrown away rather than judged.
 
 const LOCAL = /[A-Za-z0-9._%+-]/;
 const PROP_PATHS = [`/var/Orchid/${ADDR}`, ADDR, `client/${ADDR}`, "/var/Orchid", "/home/dev/plans", "/srv/Blue Orchid", `/home/dev/${ADDR}`, "plans"];
-const PROP_TERMS = [`${ADDR} (Ops)`, `Contact ${ADDR}`, `Alex <${ADDR}>`, "Blue Orchid", "Orchid Lane", `${at}example.org`, "Lane dev", "dev plans", "Orchid/alex", "plans /home", "org (Ops) Blue", "see /var", "API_KEY=Blue", "Mn34 now"];
-const PROP_FILL = ["senior.", "x", ".uk", " (Ops)", "(Ops)", "Contact ", "Orchid", "Blue ", " Lane", "see ", "mail ", "dev", " dev ", "/home/dev", "/home/dev/", "/notes.md", "/", " ", " ", ", ", " now ", "client/", "ORCHID LANE", "/var", ADDR, `senior.${ADDR}`, `${ADDR}.uk`, KEY, ` ${KEY}`, "see x API_KEY=", "see x API_KEY=Blue", "plans"];
+const PROP_TERMS = [`${ADDR} (Ops)`, `Contact ${ADDR}`, `Alex <${ADDR}>`, "Blue Orchid", "Orchid Lane", `${at}example.org`, "Lane dev", "dev plans", "Orchid/alex", "plans /home", "org (Ops) Blue", "see /var", "API_KEY=Blue", "Mn34 now", KEY.slice(0, 9)];
+const PROP_FILL = ["senior.", "x", ".uk", " (Ops)", "(Ops)", "Contact ", "Orchid", "Blue ", " Lane", "see ", "mail ", "dev", " dev ", "/home/dev", "/home/dev/", "/notes.md", "/", " ", " ", ", ", " now ", "client/", "ORCHID LANE", "/var", ADDR, `senior.${ADDR}`, `${ADDR}.uk`, KEY, ` ${KEY}`, "see x API_KEY=", "see x API_KEY=Blue", "plans", "-", "_"];
 
 // mulberry32: a small seeded generator, so every run builds the same texts.
 function rng(seed) {
@@ -519,14 +541,15 @@ function findMatches(text, { terms, paths }) {
   for (const t of terms) for (const [s, e] of occurrences(low, t.toLowerCase())) add(s, e, "<private>");
   if (/API_KEY=(?:\s|$)/.test(text)) return null;
   for (const m of text.matchAll(/API_KEY=(\S+)/g)) add(m.index + 8, m.index + m[0].length, "<redacted>");
-  for (const m of text.matchAll(/sk-[A-Za-z0-9_-]{20,}/g)) {
-    const e = m.index + m[0].length;
-    if (/(?:^|[ ,/()<>])$/.test(text.slice(0, m.index))) add(m.index, e, "<redacted>");
-    else open.push([m.index, e]);
-  }
 
   // Candidates whose neighbours decide: `sides` lists the neighbour positions.
   let waiting = [];
+  for (const [s] of occurrences(text, "sk-")) {
+    const run = /^sk-[A-Za-z0-9_-]*/.exec(text.slice(s));
+    // The rules do not say how short a key may be; 24 characters is enough.
+    if (run[0].length < 27) open.push([s, s + run[0].length]);
+    else waiting.push({ s, e: s + run[0].length, kind: "<redacted>", sides: [s - 1], key: true });
+  }
   for (const { path: p, label } of paths) {
     for (const [s, e] of occurrences(low, p.toLowerCase())) {
       if (p === ADDR && s > 0 && LOCAL.test(text[s - 1])) continue;
@@ -536,12 +559,12 @@ function findMatches(text, { terms, paths }) {
   }
   for (const [s, e] of occurrences(text, OPTS.home)) waiting.push({ s, e, kind: "~", sides: [e] });
   for (const [s, e] of occurrences(text, OPTS.user)) waiting.push({ s, e, kind: "<user>", sides: [s - 1, e] });
-  const free = (i) => /^[ ,/()<>]?$/.test(text[i] ?? "");
-  const word = (i) => /^[A-Za-z0-9]$/.test(text[i] ?? "");
+  const word = (c, i) => (c.key ? /^[A-Za-z0-9_]$/ : /^[A-Za-z0-9_-]$/).test(text[i] ?? "");
+  const free = (c, i) => (c.key ? !word(c, i) : /^[ ,/()<>]?$/.test(text[i] ?? ""));
   const coveredBy = (list) => (i) => list.some((f) => f.s <= i && f.e > i);
   for (let more = true; more; ) {
     const covered = coveredBy(found);
-    const ready = waiting.filter((c) => c.sides.every((i) => free(i) || covered(i)));
+    const ready = waiting.filter((c) => c.sides.every((i) => free(c, i) || covered(i)));
     waiting = waiting.filter((c) => !ready.includes(c));
     for (const c of ready) add(c.s, c.e, c.kind);
     more = ready.length > 0;
@@ -550,14 +573,14 @@ function findMatches(text, { terms, paths }) {
   // it, unless only other waiting candidates or an unsettled character decide.
   for (let more = true; more; ) {
     const covered = coveredBy([...found, ...waiting]);
-    const kept = waiting.filter((c) => c.sides.every((i) => !word(i) || covered(i)));
+    const kept = waiting.filter((c) => c.sides.every((i) => !word(c, i) || covered(i)));
     more = kept.length < waiting.length;
     waiting = kept;
   }
   // Two that hold each other up are settled (neither is found); a neighbour
-  // such as "-" or "." is not.
+  // such as "." is not.
   const covered = coveredBy(found);
-  if (waiting.some((c) => c.sides.some((i) => !free(i) && !word(i) && !covered(i)))) open.push(...waiting.map((c) => [c.s, c.e]));
+  if (waiting.some((c) => c.sides.some((i) => !free(c, i) && !word(c, i) && !covered(i)))) open.push(...waiting.map((c) => [c.s, c.e]));
   // An unsettled candidate inside one settled match makes no difference.
   if (open.some(([s, e]) => !found.some((f) => f.s <= s && f.e >= e))) return null;
   return found;
