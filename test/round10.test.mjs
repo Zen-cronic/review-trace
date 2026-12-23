@@ -462,6 +462,23 @@ N67_CASES.push(
   ]),
 );
 
+// N7 restated: matches that need each other all count, and one is dropped only
+// because of text that stays visible.
+N67_CASES.push(
+  ["N7 restated", "a home path directly followed by a key", {}, `see /home/dev${SK} now`, "see ~<redacted> now"],
+  ["N7 restated", "a username directly followed by a key", {}, `see dev${SK} now`, "see <user><redacted> now"],
+  ["N7 restated", "a read-dir path directly followed by a key", { paths: [{ path: "/var/plans", label: DIR }] }, `see /var/plans${SK} now`, "see <read-dir><redacted> now"],
+  ["N7 restated", "a read-file path directly followed by a key", { paths: [{ path: "/var/rules", label: FILE }] }, `see /var/rules${SK} now`, "see <read-file><redacted> now"],
+  ["N7 restated", "home path, username and term, each needing the next", { terms: ["Orchid"] }, "/home/devdevOrchid", "~<user><private>"],
+  ["N7 restated", "the username twice in a row, standing alone", {}, "devdev", "<user><user>"],
+  ["N7 restated (DERIVED)", "home path, username and key, each needing the next", {}, `see /home/devdev${SK} now`, "see ~<user><redacted> now"],
+  ["N7 restated (DERIVED)", "a home path and a username dropped because of the visible letters after them", {}, "see /home/devdevices now", "see /home/devdevices now"],
+  ["N7 restated (DERIVED)", "the username twice with a visible letter after it", {}, "see devdevs now", "see devdevs now"],
+  ["N7 restated (DERIVED)", "the username twice with a visible letter before it", {}, "see xdevdev now", "see xdevdev now"],
+  ["N7 restated (DERIVED)", "a username and a key dropped because of the visible letter before them", {}, `see xdev${SK} now`, `see xdev${SK} now`],
+  ...TOKENS.map(([name, token]) => ["N7 restated (DERIVED)", `a home path directly followed by a token starting ${name}`, {}, `see /home/dev${token} now`, "see ~<redacted> now"]),
+);
+
 const shownKey = (s) => TOKENS.reduce((o, [name, token]) => o.replaceAll(token, `[${name} token]`), String(s).replaceAll(SK, "sk-[24 letters]")).replaceAll(KEY, "[key]").replaceAll(PEM_BODY, "[body]").replaceAll(at, "@");
 
 for (const [id, what, extra, text, exact] of N67_CASES) {
@@ -486,6 +503,30 @@ test("N7 (DERIVED): a chain of 8,000 touching read paths that ends in a term is 
   assert.ok(ms < 2000, `took ${ms.toFixed(0)} ms`);
 });
 
+// Long chains: [origin, what, options, text, exact output]
+const CHAIN = 8000;
+const CHAIN_CASES = [
+  ["", "touching usernames that ends in one visible letter is left as it is", {}, "dev".repeat(CHAIN) + "x", null],
+  ["", "touching usernames that starts with one visible letter is left as it is", {}, "x" + "dev".repeat(CHAIN), null],
+  [" (DERIVED)", "touching read paths that ends in one visible letter is left as it is", { paths: PLANS }, "plans".repeat(CHAIN) + "x", null],
+  [" (DERIVED)", "touching usernames that ends in a visible letter keeps only the term before it hidden", { terms: ["Orchid"] }, "Orchid" + "dev".repeat(CHAIN) + "x", "<private>" + "dev".repeat(CHAIN) + "x"],
+  [" (DERIVED)", "touching usernames with no visible letter at either end is hidden whole", {}, "dev".repeat(CHAIN), "<user>".repeat(CHAIN)],
+];
+
+for (const [origin, what, extra, text, exact] of CHAIN_CASES) {
+  for (const name of ["redact()", "redactArgs()"]) {
+    test(`N7 restated${origin}: a chain of 8,000 ${what}, in under 2 s: ${name}`, () => {
+      const opts = { ...OPTS, ...extra };
+      const t0 = process.hrtime.bigint();
+      let out = name === "redact()" ? redact(text, opts) : redactArgs({ command: text }, opts);
+      const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+      if (name !== "redact()") out = (typeof out === "string" ? JSON.parse(out) : out).command;
+      assert.ok(out === (exact ?? text), `got ${out.length} characters: ${out.slice(0, 40)} ... ${out.slice(-40)}`);
+      assert.ok(ms < 2000, `took ${ms.toFixed(0)} ms`);
+    });
+  }
+}
+
 // N1, N6 and N7 property test. Texts are glued together from overlapping pieces; the check
 // finds every match itself, from the written rules only:
 //   email      local@domain.tld, longest run of address characters
@@ -495,11 +536,12 @@ test("N7 (DERIVED): a chain of 8,000 touching read paths that ends in a term is 
 //   home       the literal path
 //   username   the literal name
 //   key        an sk- shape, or the value of an API_KEY=value inside a line
-// A read path or home path must not be followed by a word character, nor a
-// username followed or preceded by one, unless that character is covered by
-// another match (N7). The same goes for a word character before an sk- key.
-// "-" and "_" count as word characters here, except "-" before a key. Two matches that would each count only because of the
-// other are left out: starting from what is settled, neither is ever found.
+// Neighbour rules: a read path or home path is not followed by a word
+// character, a username neither followed nor preceded by one, and an sk- key
+// not preceded by one. "-" and "_" count as word characters, except "-" before
+// a key. Every candidate counts at first; one whose neighbour rule is broken by
+// a character that no remaining candidate covers is dropped, until nothing more
+// is dropped (N7 restated). So matches that need each other all stay.
 // Where the written rules leave it open whether something is a match (say a
 // path followed by "."), the text is thrown away rather than judged.
 
@@ -539,11 +581,13 @@ function findMatches(text, { terms, paths }) {
   }
   const low = text.toLowerCase();
   for (const t of terms) for (const [s, e] of occurrences(low, t.toLowerCase())) add(s, e, "<private>");
-  if (/API_KEY=(?:\s|$)/.test(text)) return null;
+  // At the start of a line a value runs to the end of the line; only values
+  // inside a line are judged here.
+  if (/API_KEY=(?:\s|$)|^\s*[\w-]*API_KEY=/.test(text)) return null;
   for (const m of text.matchAll(/API_KEY=(\S+)/g)) add(m.index + 8, m.index + m[0].length, "<redacted>");
 
   // Candidates whose neighbours decide: `sides` lists the neighbour positions.
-  let waiting = [];
+  const waiting = [];
   for (const [s] of occurrences(text, "sk-")) {
     const run = /^sk-[A-Za-z0-9_-]*/.exec(text.slice(s));
     // The rules do not say how short a key may be: 24 characters after "sk-" is
@@ -563,26 +607,21 @@ function findMatches(text, { terms, paths }) {
   for (const [s, e] of occurrences(text, OPTS.user)) waiting.push({ s, e, kind: "<user>", sides: [s - 1, e] });
   const word = (c, i) => (c.key ? /^[A-Za-z0-9_]$/ : /^[A-Za-z0-9_-]$/).test(text[i] ?? "");
   const free = (c, i) => (c.key ? !word(c, i) : /^[ ,/()<>]?$/.test(text[i] ?? ""));
-  const coveredBy = (list) => (i) => list.some((f) => f.s <= i && f.e > i);
-  for (let more = true; more; ) {
-    const covered = coveredBy(found);
-    const ready = waiting.filter((c) => c.sides.every((i) => free(c, i) || covered(i)));
-    waiting = waiting.filter((c) => !ready.includes(c));
-    for (const c of ready) add(c.s, c.e, c.kind);
-    more = ready.length > 0;
-  }
-  // What is still waiting is no match if a plain word character stands next to
-  // it, unless only other waiting candidates or an unsettled character decide.
-  for (let more = true; more; ) {
-    const covered = coveredBy([...found, ...waiting]);
-    const kept = waiting.filter((c) => c.sides.every((i) => !word(c, i) || covered(i)));
-    more = kept.length < waiting.length;
-    waiting = kept;
-  }
-  // Two that hold each other up are settled (neither is found); a neighbour
-  // such as "." is not.
-  const covered = coveredBy(found);
-  if (waiting.some((c) => c.sides.some((i) => !free(c, i) && !word(c, i) && !covered(i)))) open.push(...waiting.map((c) => [c.s, c.e]));
+  // The candidates left when `passes(c, i)` says which visible neighbours are fine.
+  const remaining = (passes) => {
+    let list = waiting;
+    for (let before = -1; before !== list.length; ) {
+      before = list.length;
+      const all = [...found, ...list];
+      list = list.filter((c) => c.sides.every((i) => passes(c, i) || all.some((f) => f.s <= i && f.e > i)));
+    }
+    return list;
+  };
+  // A neighbour such as "." is unsettled: judge it both ways. A candidate that
+  // stays only when "." is fine is open.
+  const strict = remaining(free);
+  for (const c of remaining((c, i) => !word(c, i))) if (!strict.includes(c)) open.push([c.s, c.e]);
+  for (const c of strict) add(c.s, c.e, c.kind);
   // An unsettled candidate inside one settled match makes no difference.
   if (open.some(([s, e]) => !found.some((f) => f.s <= s && f.e >= e))) return null;
   return found;
