@@ -1,4 +1,4 @@
-// Acceptance tests for fix list round 10, items N1 to N4, N6 and N7
+// Acceptance tests for fix list round 10, items N1 to N4 and N6 to N8
 // (BUILD_NOTES/fix-list-round10.md; N5 is a change to round9.test.mjs).
 // Black-box: redact(), redactArgs() and acquireLock() are called through their
 // exports; the runner is driven through its CLI and env with a fake
@@ -765,6 +765,207 @@ test(`N1, N6, N7 (DERIVED, property, seed ${PROP_SEED}): redact() gives each mer
     return hasExpectedShape(out, c.text, c.stretches) ? null : { name: "redact()", out };
   });
 });
+
+// N8: common ways a secret is passed. The value goes, the name stays.
+// VAL is a harmless made-up value; nothing in it looks like a real key.
+
+const VAL = ["Vq7", "Lm2", "Xz9"].join("");
+const R = "<redacted>";
+const TERM8 = { terms: ["Blue Orchid"] };
+const parseArgs = (args) => (typeof args === "string" ? JSON.parse(args) : args);
+
+// The rules do not say whether the quotes around a hidden value stay, so a
+// marker between a matching pair of quotes counts as the bare marker. A single
+// leftover quote does not.
+const bareMarkers = (s) => s.replace(/(\\?["'])<redacted>\1/g, R);
+
+const N8_HIDDEN = [
+  // [letter and origin, what, text, expected redact() output, options]
+  ["a", "--env=NAME=value", `x --env=API_KEY=${VAL}`, `x --env=API_KEY=${R}`],
+  ["a", "-e=NAME=value", `x -e=API_KEY=${VAL}`, `x -e=API_KEY=${R}`],
+  ["a", "an assignment inside another", `FOO=API_KEY=${VAL}`, `FOO=API_KEY=${R}`],
+  ["a", "a chain of assignments", `x A=B=C=D=API_KEY=${VAL} now`, `x A=B=C=D=API_KEY=${R} now`],
+  ["a (DERIVED)", "a name with '-' and small letters inside another assignment", `x --set=api-key=${VAL} now`, `x --set=api-key=${R} now`],
+  ["a (DERIVED)", "docker run with several settings", `docker run --rm --env=API_KEY=${VAL} --env=MODE=fast -p 80:80 app`, `docker run --rm --env=API_KEY=${R} --env=MODE=fast -p 80:80 app`],
+  ["a", "docker build with --build-arg=NAME=value", `docker build --build-arg=NPM_TOKEN=${VAL} -t app .`, `docker build --build-arg=NPM_TOKEN=${R} -t app .`],
+  ["a", "a quoted URL whose query ends in a secret", `curl "https://x.example/?a=1&api_key=${VAL}"`, `curl "https://x.example/?a=1&api_key=${R}"`],
+  ["a", "a quoted URL with other parameters around the secret", `curl -s "https://x.example/v1?a=1&api_key=${VAL}&b=2" -o out.json`, `curl -s "https://x.example/v1?a=1&api_key=${R}&b=2" -o out.json`],
+  ["a", "a URL query value that ends at '#'", `open "https://x.example/?api_key=${VAL}#top" now`, `open "https://x.example/?api_key=${R}#top" now`],
+  ["a", "a URL without quotes keeps its other parameters", `see https://x.example/?api_key=${VAL}&page=2 now`, `see https://x.example/?api_key=${R}&page=2 now`],
+  ["a (DERIVED)", "two secrets in one URL query", `see 'https://x.example/?token=${VAL}&page=2&client_secret=${VAL}' now`, `see 'https://x.example/?token=${R}&page=2&client_secret=${R}' now`],
+  ["a (DERIVED)", "a value that runs into a private term", "x --env=API_KEY=Blue Orchid now", `x --env=API_KEY=${R} now`, TERM8],
+  ["b", "an open quote at the start of a line", `API_KEY="${VAL} def`, `API_KEY=${R}`],
+  ["b", "an open quote inside a line", `x API_KEY="${VAL} def ghi`, `x API_KEY=${R}`],
+  ["b", "an open quote hides to the end of its own line only", `x API_KEY="${VAL} def\nnext line`, `x API_KEY=${R}\nnext line`],
+  ["b (DERIVED)", "an open single quote", `x API_KEY='${VAL} def`, `x API_KEY=${R}`],
+  ["c", "--api-key and a word", `cli --api-key ${VAL} go`, `cli --api-key ${R} go`],
+  ["c", "--token and a word at the end", `cli --token ${VAL}`, `cli --token ${R}`],
+  ["c", "--password and a quoted value with a space", `cli --password "${VAL} b" go`, `cli --password ${R} go`],
+  ["c (DERIVED)", "--password and a value in single quotes", `cli --password '${VAL} b' go`, `cli --password ${R} go`],
+  ["c (DERIVED)", "two secret flags", `cli --token ${VAL} --region us --client-secret ${VAL} go`, `cli --token ${R} --region us --client-secret ${R} go`],
+  ["c (DERIVED)", "a flag inside a quoted command", `bash -c "cli --token ${VAL}" now`, `bash -c "cli --token ${R}" now`],
+  ["c (DERIVED)", "a value that runs into a private term", "cli --token Blue Orchid go", `cli --token ${R} go`, TERM8],
+  ["c (DERIVED)", "a value that holds the home path", "cli --token /home/dev/a go", `cli --token ${R} go`],
+  ["d", "Bearer", `Authorization: Bearer ${VAL}`, `Authorization: Bearer ${R}`],
+  ["d", "Basic in small letters", `authorization: basic ${VAL}`, `authorization: basic ${R}`],
+  ["d", "token", `Authorization: token ${VAL}`, `Authorization: token ${R}`],
+  ["d", "capital letters", `AUTHORIZATION: BEARER ${VAL}`, `AUTHORIZATION: BEARER ${R}`],
+  ["d", "curl with the header in double quotes", `curl -H "Authorization: Bearer ${VAL}" https://x.example/a`, `curl -H "Authorization: Bearer ${R}" https://x.example/a`],
+  ["d", "curl with the header in single quotes and a second header", `curl -H 'Authorization: Basic ${VAL}' -H 'Accept: text/html' https://x.example/a`, `curl -H 'Authorization: Basic ${R}' -H 'Accept: text/html' https://x.example/a`],
+  ["d (DERIVED)", "a value that runs into a private term", 'curl -H "Authorization: Bearer Blue Orchid" x', `curl -H "Authorization: Bearer ${R}" x`, TERM8],
+  ["e", "a JSON member", `{"api_key":"${VAL}"}`, `{"api_key":${R}}`],
+  ["e", "a JSON member with a space, next to a number", `{"apiKey": "${VAL}", "b": 1}`, `{"apiKey": ${R}, "b": 1}`],
+  ["e", "single quotes", `{'token': '${VAL}'}`, `{'token': ${R}}`],
+  ["e", "escaped quotes", `{\\"api_key\\":\\"${VAL}\\",\\"b\\":2}`, `{\\"api_key\\":${R},\\"b\\":2}`],
+  ["e (DERIVED)", "a value with a space", `{"password":"${VAL} b","c":"d"}`, `{"password":${R},"c":"d"}`],
+  ["e (DERIVED)", "a value that holds an escaped quote", `{"password":"aa\\"${VAL}","c":"d"}`, `{"password":${R},"c":"d"}`],
+  ["e (DERIVED)", "a value that is a private term", '{"api_key":"Blue Orchid","c":"Blue Orchid"}', `{"api_key":${R},"c":"<private>"}`, TERM8],
+  ["e (DERIVED)", "curl with a JSON body", `curl -X POST https://x.example/v1 -d '{"model":"m1","api_key":"${VAL}","max_tokens":4000}'`, `curl -X POST https://x.example/v1 -d '{"model":"m1","api_key":${R},"max_tokens":4000}'`],
+  ["f", "a key shape as the name before an assignment", `${SK}=API_KEY=abc`, `${R}=API_KEY=${R}`],
+  ["f (DERIVED)", "the same inside a line", `see ${SK}=API_KEY=${VAL} now`, `see ${R}=API_KEY=${R} now`],
+];
+
+// Texts redact() leaves as they are today (checked on f4f37e7) and must still.
+const N8_VISIBLE = [
+  ["prose with a secret word", "the token was refused"],
+  ["prose with 'key'", "the key point is that a password is required"],
+  ["a plain 'key: value'", "key: value"],
+  ["a plain 'token: word'", "token: expired"],
+  ["a count after a colon", "tokens: 12"],
+  ["a name with no value", "export API_KEY"],
+  ["a name with '=' and no value", "API_KEY="],
+  ["a code line that reads a variable", "return process.env.API_KEY;"],
+  ["typed parameters", "function send(token: string, key: number) {}"],
+  ["a type with a secret name", "type A = { apiKey: string }"],
+  ["a loop over keys", "for (const key of keys) show(key)"],
+  ["a switch case", "case 'token': return 1"],
+  ["a ternary with quoted words", "token ? 'a' : 'b'"],
+  ["ordinary settings", "PORT=4321 NODE_ENV=test npm start"],
+  ["ordinary nested settings", "docker run --env=MODE=fast --env=PORT=80 app"],
+  ["an ordinary docker build", "docker build --build-arg=NODE_VERSION=22 -t app ."],
+  ["an ordinary URL query", 'curl "https://x.example/?page=2&sort=asc#top" -o out.json'],
+  ["a secret word as a query value", "see https://x.example/?q=token&page=2 now"],
+  ["a flag followed by another flag", "cli --token --verbose go"],
+  ["a flag followed by a short flag", "cli --token -v go"],
+  ["a flag at the end", "cli --token"],
+  ["a flag at the end of its line (DERIVED)", "cli --token\nnext line"],
+  ["a name after one '-'", "cli -token abc go"],
+  ["an ordinary flag and its value", "cli --region us --verbose go"],
+  ["a search for a secret word", 'grep -rn "api_key" src/ --include token.js'],
+  ["prose about authorization", "the authorization was refused"],
+  ["an authorization header with no scheme", "Authorization: none"],
+  ["another header", 'curl -H "Accept: text/html" https://x.example/a'],
+  ["prose about a bearer", "the bearer of this note"],
+  ["token counts in JSON", '{"input_tokens":123,"output_tokens": 45}'],
+  ["true, false and null in JSON", '{"token":null,"key":true,"password": false}'],
+  ["an array in JSON", '{"keys":["a","b"]}'],
+  ["an object in JSON", '{"token":{"count":3}}'],
+  ["counts in escaped JSON", '{\\"input_tokens\\":123,\\"token\\":null}'],
+  ["a secret word as a JSON value", '{"type":"token","name":"key"}'],
+  ["a JSON member with an ordinary name", '{"model":"m1","path":"src/token.js"}'],
+];
+
+for (const [id, what, text, expected, extra] of N8_HIDDEN) {
+  const opts = { ...OPTS, ...extra };
+  test(`N8${id}: ${what}: redact() hides the value and keeps the rest`, () => {
+    const out = bareMarkers(redact(text, opts));
+    assert.ok(out === bareMarkers(expected), `got: ${shown(shownKey(out))}`);
+  });
+  test(`N8${id}: ${what}: redactArgs() does the same and gives valid JSON`, () => {
+    const out = bareMarkers(parseArgs(redactArgs({ command: text }, opts)).command);
+    assert.ok(out === bareMarkers(expected), `got: ${shown(shownKey(out))}`);
+  });
+}
+
+for (const [what, text] of N8_VISIBLE) {
+  test(`N8 stays visible: ${what}, in redact() and redactArgs()`, () => {
+    assert.equal(redact(text, OPTS), text);
+    assert.equal(parseArgs(redactArgs({ command: text }, OPTS)).command, text);
+  });
+}
+
+test("N8e: redactArgs() hides a string argument whose own key is a secret name, and only that", () => {
+  const out = parseArgs(redactArgs({ api_key: VAL, apiKey: `${VAL} b`, "client-secret": VAL, url: "https://x.example/a" }, OPTS));
+  assert.deepEqual(out, { api_key: R, apiKey: R, "client-secret": R, url: "https://x.example/a" });
+});
+
+test("N8e: redactArgs() keeps numbers, true, false and null under a secret name", () => {
+  const args = { max_tokens: 4000, token: null, key: true, password: false, pattern: "token" };
+  assert.deepEqual(parseArgs(redactArgs(args, OPTS)), args);
+});
+
+test("N8e (DERIVED): redactArgs() hides a string under a secret name inside a nested object", () => {
+  const out = parseArgs(redactArgs({ env: { API_KEY: VAL, MODE: "fast" }, list: [{ token: VAL, n: 1 }] }, OPTS));
+  assert.deepEqual(out, { env: { API_KEY: R, MODE: "fast" }, list: [{ token: R, n: 1 }] });
+});
+
+test("N8e (DERIVED): a secret argument that holds quotes, a line break and a private term is hidden whole and the output is valid JSON", () => {
+  const out = parseArgs(redactArgs({ token: `a"${VAL}\n' Blue Orchid`, note: "Blue Orchid" }, { ...OPTS, ...TERM8 }));
+  assert.deepEqual(out, { token: R, note: "<private>" });
+});
+
+// Time: 200,000 characters of each shape, in a separate process with a time
+// limit, so a version that is not linear cannot hang this file.
+function timedRedaction(unit) {
+  const script = `
+    import { redact, redactArgs } from ${JSON.stringify(pathToFileURL(path.join(WT, "lib", "engine.mjs")).href)};
+    const unit = ${JSON.stringify(unit)};
+    const text = unit.repeat(Math.ceil(200000 / unit.length));
+    const opts = ${JSON.stringify({ ...OPTS, ...TERM8 })};
+    const t0 = performance.now();
+    const out = redact(text, opts);
+    const t1 = performance.now();
+    const args = redactArgs({ command: text }, opts);
+    const t2 = performance.now();
+    let valid = true;
+    try { if (typeof args === "string") JSON.parse(args); } catch { valid = false; }
+    process.stdout.write(JSON.stringify({ redactMs: t1 - t0, argsMs: t2 - t1, valid, left: out.includes(${JSON.stringify(VAL)}) }));
+  `;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 10000, killSignal: "SIGKILL" });
+  assert.notEqual(r.signal, "SIGKILL", "not finished after 10 s");
+  let o = null;
+  try {
+    o = JSON.parse(r.stdout);
+  } catch {}
+  assert.ok(o, `the child printed no result: ${String(r.stderr).slice(0, 200)}`);
+  return o;
+}
+
+for (const [id, what, unit] of [
+  ["a", "nested assignments", `x --env=API_KEY=${VAL} app `],
+  ["a", "URL queries", `"https://x.example/?a=1&api_key=${VAL}&b=2" `],
+  ["b", "open quotes, one per line", `x API_KEY="${VAL} def\n`],
+  ["c", "flags", `cli --api-key ${VAL} --password "${VAL} b" `],
+  ["d", "authorization headers", `-H "Authorization: Bearer ${VAL}" `],
+  ["e", "JSON members", `{"api_key":"${VAL}","n":1},`],
+  ["e", "escaped JSON members", `{\\"api_key\\":\\"${VAL}\\"},`],
+  ["f", "key shapes before assignments", `${SK}=API_KEY=${VAL} `],
+]) {
+  test(`N8${id}: 200,000 characters of ${what} are hidden in under 2 s, by redact() and by redactArgs()`, () => {
+    const o = timedRedaction(unit);
+    assert.ok(o.redactMs < 2000 && o.argsMs < 2000, `took ${o.redactMs.toFixed(0)} ms and ${o.argsMs.toFixed(0)} ms`);
+    assert.equal(o.valid, true, "redactArgs() output is not valid JSON");
+    assert.equal(o.left, false, "a value is still in the output");
+  });
+}
+
+for (const [what, unit] of [
+  ["one endless chain of assignments", "A="],
+  ["one endless chain of secret names", "API_KEY="],
+  ["open quotes on one line", 'x API_KEY="a '],
+  ["flags with no value", "--token "],
+  ["JSON names with an open value", '"api_key":"'],
+  ["backslashes", "\\"],
+  ["quotes", '"'],
+  ["letters of a long name", "key_"],
+  ["scheme words with no value", "Authorization: Bearer "],
+]) {
+  test(`N8 (DERIVED): 200,000 characters of ${what} take under 2 s and give valid JSON`, () => {
+    const o = timedRedaction(unit);
+    assert.ok(o.redactMs < 2000 && o.argsMs < 2000, `took ${o.redactMs.toFixed(0)} ms and ${o.argsMs.toFixed(0)} ms`);
+    assert.equal(o.valid, true, "redactArgs() output is not valid JSON");
+  });
+}
 
 // N2: a signal while the event log is still closing
 
