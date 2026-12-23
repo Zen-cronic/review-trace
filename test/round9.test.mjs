@@ -26,6 +26,8 @@ const WT = path.resolve(HERE, "..");
 const REVIEW = path.join(WT, "review.mjs");
 const LOCK_MODULE = path.join(WT, "lib", "lock.mjs");
 const FAKE_CLI = path.join(HERE, "fixtures", "round9", "fake-cli.mjs");
+// The L1 tests need a holder that really keeps the pipes open (N5).
+const HOLDER_CLI = path.join(HERE, "fixtures", "round10", "fake-cli.mjs");
 const HOLDER_MARK = "sr-round9-holder";
 const SID = "7b2e4c9a-9999-4444-9555-666677779999";
 const TID = "01a29b7b-0000-7000-8000-00000000e00e";
@@ -221,9 +223,9 @@ function makeOutside(prefix = "sr-round9-outside-") {
   return dir;
 }
 
-function writeFake(ctx, kind, steps, extra = {}, { name = `fake-${kind}`, record = ctx.record } = {}) {
+function writeFake(ctx, kind, steps, extra = {}, { name = `fake-${kind}`, record = ctx.record, source = FAKE_CLI } = {}) {
   const bin = path.join(ctx.home, "bin", `${name}.mjs`);
-  fs.writeFileSync(bin, `#!${process.execPath}\n${fs.readFileSync(FAKE_CLI, "utf8")}`);
+  fs.writeFileSync(bin, `#!${process.execPath}\n${fs.readFileSync(source, "utf8")}`);
   fs.chmodSync(bin, 0o755);
   fs.writeFileSync(bin + ".json", JSON.stringify({ kind, record, steps, signalLog: ctx.signalLog, ...extra }));
   return bin;
@@ -408,12 +410,15 @@ const lateLine = (ctx, kind) => JSON.stringify(kind === "claude" ? claudeText("m
 
 // Starts run A on ctx.out with a reviewer whose holder keeps the pipes open
 // after the reviewer exits on SIGTERM; waits until A has logged the open tool
-// call, sends SIGTERM and busy-waits for review.lock to go. If A keeps the lock
-// while the pipes stay open (allowed by L1), the holder is released first and
-// the wait goes on. Returns the snapshot taken the moment the lock was gone.
+// call, sends SIGTERM and busy-waits for review.lock to go. The lock must go
+// within the stop budget (about 8 s) while the holder still owns the pipes
+// (N5): a runner that waits for the pipes to close fails here. The holder is
+// released only by the caller, after this. Returns the snapshot taken the
+// moment the lock was gone.
+const STOP_BUDGET_MS = 8500;
 async function interruptWithLatePipes(ctx, engine) {
   const steps = [{ fixture: engine === "claude" ? slowClaudeStream(ctx) : slowCodexStream(ctx), exitCode: 0 }];
-  const bin = writeFake(ctx, engine, steps, { onSignal: "exit", graceMs: 0, hold: { release: ctx.release, line: lateLine(ctx, engine), maxMs: 30000 } }, { name: `fake-${engine}-a` });
+  const bin = writeFake(ctx, engine, steps, { onSignal: "exit", graceMs: 0, hold: { release: ctx.release, line: lateLine(ctx, engine), maxMs: 30000 } }, { name: `fake-${engine}-a`, source: HOLDER_CLI });
   const a = await startReview(ctx, { engine, arm: "plain", run: "A", briefPath: writeBrief(ctx, "Review the change.\n", "brief-a.txt"), bin, sentry: "hang", killAfterMs: 40000 });
   const started = await waitFor(() => records(ctx.record, "start")[0], 15000, "run A's reviewer to start");
   trackFakes(ctx.record, bin);
@@ -422,24 +427,20 @@ async function interruptWithLatePipes(ctx, engine) {
   assert.ok(fs.existsSync(ctx.lock), "setup: run A holds no review.lock while its reviewer runs");
   const tSig = Date.now();
   process.kill(a.child.pid, "SIGTERM");
-  let releasedEarly = false;
-  let gone = spinUntil(() => !fs.existsSync(ctx.lock), 9000);
-  let snap = snapshot(ctx.out);
-  if (!gone) {
-    releasedEarly = true;
-    fs.writeFileSync(ctx.release, "go\n");
-    gone = spinUntil(() => !fs.existsSync(ctx.lock), 9000);
-    snap = snapshot(ctx.out);
-  }
-  assert.ok(gone, `run A still holds review.lock ${Date.now() - tSig} ms after SIGTERM, with its reviewer gone and its pipes closed`);
-  return { a, bin, started, tSig, snap, releasedEarly };
+  const gone = spinUntil(() => !fs.existsSync(ctx.lock), STOP_BUDGET_MS);
+  const waited = Date.now() - tSig;
+  const snap = snapshot(ctx.out);
+  const holder = records(ctx.record, "holder")[0];
+  assert.ok(holder && stillOurs(holder.pid, HOLDER_MARK), "setup: the holder no longer owns the reviewer's pipes");
+  assert.ok(gone, `run A still holds review.lock ${waited} ms after SIGTERM while a holder keeps its reviewer's pipes open (stop budget about 8 s)`);
+  return { a, bin, started, tSig, snap };
 }
 
 const release = (ctx) => fs.writeFileSync(ctx.release, "go\n");
 
 test("L1: a late close from interrupted run A after it removed its lock does not change run B's report, event log or summary.json in the same --out folder", async (t) => {
   const ctx = makeHome();
-  const { a, releasedEarly } = await interruptWithLatePipes(ctx, "claude");
+  const { a } = await interruptWithLatePipes(ctx, "claude");
 
   // Run B takes the folder and finishes with it: its reviewer has exited, its
   // summary.json is in place and its lock is gone. A's pipes are released at
@@ -463,7 +464,6 @@ test("L1: a late close from interrupted run A after it removed its lock does not
 
   // A's pipes have now closed (with one late line first); wait for A to exit.
   if (!aliveAtRelease) t.diagnostic("run A had already exited before its pipes closed, so no late close could reach it (this run passes by timing)");
-  if (releasedEarly) t.diagnostic("run A kept review.lock until its pipes closed (allowed by L1), so B ran after A's close");
   const rA = await a.done;
   t.diagnostic(`run A exited ${rA.tEnd - tRelease} ms after its pipes were released`);
   assert.equal(rA.timedOut, false, "run A was still running 40 s after SIGTERM");
@@ -477,12 +477,12 @@ for (const engine of ["claude", "codex"]) {
   const origin = engine === "claude" ? "" : " (DERIVED)";
   test(`L1${origin}: interrupted run A (${engine}) has written summary.json marked interrupted when its lock disappears, and writes nothing in --out after that, even when its pipes close late`, async (t) => {
     const ctx = makeHome();
-    const { a, snap, releasedEarly } = await interruptWithLatePipes(ctx, engine);
+    const { a, snap } = await interruptWithLatePipes(ctx, engine);
     const s = summaryIn(snap);
     assert.ok(s, `summary.json did not exist when review.lock was removed (files then: ${[...snap.keys()].join(", ")})`);
     assert.equal(s.pass1?.interrupted, "SIGTERM", `summary.json when review.lock was removed: ${shortJson(s)}`);
     const aliveAtRelease = running(a.child);
-    if (!aliveAtRelease && !releasedEarly) t.diagnostic("run A had already exited before its pipes closed, so no late close could reach it (this run passes by timing)");
+    if (!aliveAtRelease) t.diagnostic("run A had already exited before its pipes closed, so no late close could reach it (this run passes by timing)");
     release(ctx);
     const rA = await a.done;
     assert.equal(rA.timedOut, false, "run A was still running 40 s after SIGTERM");
