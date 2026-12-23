@@ -811,6 +811,16 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile, progr
   });
 }
 
+// Once a stop signal has come, the run goes no further: finishInterrupted
+// ends it and exits.
+const halted = () => new Promise(() => {});
+
+// Runs one pass inside its agent span. The span ends when the callback below
+// settles. If a stop signal came while the pass was still settling (its event
+// log closing, say), the callback never settles, whether the pass worked or
+// failed, so the span stays open and listed for finishInterrupted to end.
+// From the check to the end of the span nothing waits on anything outside,
+// so no signal can come in between.
 async function agentSpan(passName, prompt, fn) {
   return Sentry.startSpan(
     {
@@ -829,7 +839,7 @@ async function agentSpan(passName, prompt, fn) {
     async (span) => {
       track(span, "agent");
       try {
-        const r = await fn(span);
+        const r = await fn(span).finally(() => (stopping ? halted() : undefined));
         if (conversationId) span.setAttribute("gen_ai.conversation.id", conversationId);
         span.setAttribute("gen_ai.output.messages", text("assistant", r.report, 8000));
         span.setAttribute("review.tool_calls", r.toolCount);
@@ -960,10 +970,6 @@ async function finishInterrupted(sig, reviewer, stopStart, logsClosed) {
   await Promise.race([Sentry.flush(flushMs).catch(() => {}), new Promise((r) => (timer = setTimeout(r, flushMs)))]);
   clearTimeout(timer);
 }
-
-// Once a stop signal has come, the run goes no further: finishInterrupted
-// ends it and exits.
-const halted = () => new Promise(() => {});
 
 const briefText = readFileSync(opt.brief, "utf8");
 
