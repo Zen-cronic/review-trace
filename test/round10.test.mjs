@@ -826,6 +826,7 @@ const N8_HIDDEN = [
 ];
 
 // Texts redact() leaves as they are today (checked on f4f37e7) and must still.
+// The token counts added below are the exception: they are hidden on f4f37e7.
 const N8_VISIBLE = [
   ["prose with a secret word", "the token was refused"],
   ["prose with 'key'", "the key point is that a password is required"],
@@ -865,6 +866,32 @@ const N8_VISIBLE = [
   ["a JSON member with an ordinary name", '{"model":"m1","path":"src/token.js"}'],
 ];
 
+// Token counts: a value of digits only stays when the name ends in "tokens".
+N8_VISIBLE.push(
+  ["a token count as an assignment", "max_tokens=4000"],
+  ["a token count inside a line", "run max_tokens=4000 now"],
+  ["a token count as a flag with '='", "cli --max-tokens=4000 go"],
+  ["a token count as a flag and a word", "cli --max-tokens 4000 go"],
+  ["a token count as a JSON string", '{"max_tokens":"4000","model":"m1"}'],
+  ["a token count in capital letters (DERIVED)", "run MAX_TOKENS=4000 now"],
+  ["a token count inside another assignment (DERIVED)", "docker run --env=MAX_TOKENS=4000 app"],
+  ["a token count in a URL query (DERIVED)", "see https://x.example/?max_tokens=4000&page=2 now"],
+  ["a token count as an escaped JSON string (DERIVED)", '{\\"max_tokens\\":\\"4000\\"}'],
+);
+N8_HIDDEN.push(
+  ["-count", "a name that ends in 'tokens' with letters in the value", "API_TOKENS=abc123", `API_TOKENS=${R}`],
+  ["-count", "a digits-only value whose name ends in 'token'", "API_TOKEN=4000", `API_TOKEN=${R}`],
+  ["-count (DERIVED)", "the same two as flags", "cli --api-tokens abc123 --api-token 4000 go", `cli --api-tokens ${R} --api-token ${R} go`],
+  ["-count (DERIVED)", "the same two as JSON strings", '{"api_tokens":"abc123","api_token":"4000"}', `{"api_tokens":${R},"api_token":${R}}`],
+  // The authorization header as an object member.
+  ["d", "an authorization member in JSON", `{"Authorization":"Bearer ${VAL}"}`, `{"Authorization":"Bearer ${R}"}`],
+  ["d", "an authorization member with a space, next to another header", `{"Authorization": "Bearer ${VAL}", "Accept": "text/html"}`, `{"Authorization": "Bearer ${R}", "Accept": "text/html"}`],
+  ["d", "an authorization member in single quotes and small letters", `{'authorization': 'basic ${VAL}'}`, `{'authorization': 'basic ${R}'}`],
+  ["d", "an authorization member in escaped quotes", `{\\"Authorization\\":\\"token ${VAL}\\",\\"b\\":2}`, `{\\"Authorization\\":\\"token ${R}\\",\\"b\\":2}`],
+  ["d", "an authorization member with no known scheme goes whole", `{"Authorization":"${VAL} x","b":1}`, `{"Authorization":${R},"b":1}`],
+  ["d (DERIVED)", "an authorization member that runs into a private term", '{"Authorization":"Bearer Blue Orchid","b":1}', `{"Authorization":"Bearer ${R}","b":1}`, TERM8],
+);
+
 for (const [id, what, text, expected, extra] of N8_HIDDEN) {
   const opts = { ...OPTS, ...extra };
   test(`N8${id}: ${what}: redact() hides the value and keeps the rest`, () => {
@@ -902,6 +929,17 @@ test("N8e (DERIVED): redactArgs() hides a string under a secret name inside a ne
 test("N8e (DERIVED): a secret argument that holds quotes, a line break and a private term is hidden whole and the output is valid JSON", () => {
   const out = parseArgs(redactArgs({ token: `a"${VAL}\n' Blue Orchid`, note: "Blue Orchid" }, { ...OPTS, ...TERM8 }));
   assert.deepEqual(out, { token: R, note: "<private>" });
+});
+
+test("N8-count: redactArgs() keeps a digits-only string under a name that ends in 'tokens', and hides the other two", () => {
+  const out = parseArgs(redactArgs({ max_tokens: "4000", api_tokens: "abc123", api_token: "4000" }, OPTS));
+  assert.deepEqual(out, { max_tokens: "4000", api_tokens: R, api_token: R });
+});
+
+test("N8d: redactArgs() hides a string under a key named Authorization, in any case, and keeps a known scheme word", () => {
+  const args = { headers: { Authorization: `Bearer ${VAL}`, Accept: "text/html" }, authorization: `basic ${VAL}`, AUTHORIZATION: `${VAL} x` };
+  const out = parseArgs(redactArgs(args, OPTS));
+  assert.deepEqual(out, { headers: { Authorization: `Bearer ${R}`, Accept: "text/html" }, authorization: `basic ${R}`, AUTHORIZATION: R });
 });
 
 // Time: 200,000 characters of each shape, in a separate process with a time
