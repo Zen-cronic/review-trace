@@ -546,9 +546,11 @@ function findMatches(text, { terms, paths }) {
   let waiting = [];
   for (const [s] of occurrences(text, "sk-")) {
     const run = /^sk-[A-Za-z0-9_-]*/.exec(text.slice(s));
-    // The rules do not say how short a key may be; 24 characters is enough.
-    if (run[0].length < 27) open.push([s, s + run[0].length]);
-    else waiting.push({ s, e: s + run[0].length, kind: "<redacted>", sides: [s - 1], key: true });
+    // The rules do not say how short a key may be: 24 characters after "sk-" is
+    // enough, fewer than 10 is taken as no key, and in between is not judged.
+    const length = run[0].length - 3;
+    if (length >= 10 && length < 24) return null;
+    if (length >= 24) waiting.push({ s, e: s + run[0].length, kind: "<redacted>", sides: [s - 1], key: true });
   }
   for (const { path: p, label } of paths) {
     for (const [s, e] of occurrences(low, p.toLowerCase())) {
