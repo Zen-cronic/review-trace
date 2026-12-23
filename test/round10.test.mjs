@@ -1,4 +1,4 @@
-// Acceptance tests for fix list round 10, items N1 to N4
+// Acceptance tests for fix list round 10, items N1 to N4, N6 and N7
 // (BUILD_NOTES/fix-list-round10.md; N5 is a change to round9.test.mjs).
 // Black-box: redact(), redactArgs() and acquireLock() are called through their
 // exports; the runner is driven through its CLI and env with a fake
@@ -404,21 +404,87 @@ test("N1 (DERIVED): 200,000 characters of overlapping matches are redacted in un
   assert.ok(ms < 2000, `took ${ms.toFixed(0)} ms`);
 });
 
-// N1 property test. Texts are glued together from overlapping pieces; the check
+// N6 and N7: key shapes join the merge; a hidden neighbour is no boundary failure
+
+const KEY = "sk-" + "projAb12Cd34" + "Ef56Gh78Ij90Kl12Mn34";
+const PEM_BODY = "MIIEv" + "QIBADANBgkqhkiG9w0BAQEFAASC";
+const PEM = "-----BEGIN " + "PRIVATE KEY-----\n" + PEM_BODY + "\n-----END " + "PRIVATE KEY-----";
+const PLANS = [{ path: "plans", label: DIR }];
+
+const N67_CASES = [
+  // [id and origin, what, options, text, exact output]
+  ["N6", "a term that starts in a NAME=value value and runs past it", { terms: ["Blue Orchid"] }, "x TOKEN=Blue Orchid", "x TOKEN=<redacted>"],
+  ["N6 (DERIVED)", "the same with text after it", { terms: ["Blue Orchid"] }, "x TOKEN=Blue Orchid now", "x TOKEN=<redacted> now"],
+  ["N6 (DERIVED)", "a term that ends inside a key", { terms: ["key " + KEY.slice(0, 9)] }, `use key ${KEY} now`, "use <redacted> now"],
+  ["N6 (DERIVED)", "a term that starts inside a key", { terms: [KEY.slice(-4) + " now"] }, `use ${KEY} now then`, "use <redacted> then"],
+  ["N6 (DERIVED)", "a term that covers the middle of a key", { terms: ["Cd34"] }, `use ${KEY} now`, "use <redacted> now"],
+  ["N6 (DERIVED)", "a term that covers the middle of a NAME=value value", { terms: ["Cd34"] }, "x TOKEN=abcCd34xyz now", "x TOKEN=<redacted> now"],
+  ["N6 (DERIVED)", "a term that covers part of the name in NAME=value", { terms: ["token"] }, "x API_TOKEN=abc123 now", "x API_<private>=<redacted> now"],
+  ["N6 (DERIVED)", "a term that covers the name and the start of the value", { terms: ["TOKEN=Blue"] }, "x TOKEN=Blue42 now", "x <redacted> now"],
+  ["N6 (DERIVED)", "a read-dir path that starts in a value and runs past it", { paths: [{ path: "/srv/Blue Orchid", label: DIR }] }, "x API_KEY=/srv/Blue Orchid/a.md now", "x API_KEY=<redacted>/a.md now"],
+  ["N6 (DERIVED)", "an address whose first part is a key", {}, `mail ${KEY}${at}example.org now`, "mail <redacted> now"],
+  ["N6 (DERIVED)", "a term that starts inside a PEM block", { terms: ["PRIVATE KEY----- Orchid"] }, `before\n${PEM} Orchid now`, "before\n<redacted> now"],
+  ["N7", "a home path right before a term", { terms: ["Orchid"] }, "/home/devOrchid", "~<private>"],
+  ["N7", "a username right after a term", { terms: ["Blue Orchid"] }, "Blue Orchiddev", "<private><user>"],
+  ["N7", "a longer folder name than the home path (unchanged)", { terms: ["Orchid"] }, "/home/devices", "/home/devices"],
+  ["N7", "a longer word than the username after a term (unchanged)", { terms: ["Orchid"] }, "Orchiddevice", "<private>device"],
+  ["N7 (DERIVED)", "a username right before a term", { terms: ["Orchid"] }, "see devOrchid now", "see <user><private> now"],
+  ["N7 (DERIVED)", "a username between two terms", { terms: ["Orchid"] }, "OrchiddevOrchid", "<private><user><private>"],
+  ["N7 (DERIVED)", "a username with a hidden neighbour on one side only (unchanged)", { terms: ["Orchid"] }, "xdevOrchid", "xdev<private>"],
+  ["N7 (DERIVED)", "a read-dir path right before a term", { terms: ["Orchid"], paths: [{ path: "/var/plans", label: DIR }] }, "see /var/plansOrchid now", "see <read-dir><private> now"],
+  ["N7 (DERIVED)", "a read-file path right before a term", { terms: ["Orchid"], paths: [{ path: "/var/rules", label: FILE }] }, "see /var/rulesOrchid now", "see <read-file><private> now"],
+  ["N7 (DERIVED)", "a hidden neighbour that is itself followed by a letter", { terms: ["Orchid"] }, "/home/devOrchids", "~<private>s"],
+  ["N7 (DERIVED)", "home, then username, then term", { terms: ["Orchid"] }, "/home/dev/devOrchid", "~/<user><private>"],
+  ["N7 (DERIVED)", "a chain where the home path counts only once the read path after it does", { terms: ["Orchid"], paths: PLANS }, "/home/devplansOrchid", "~<read-dir><private>"],
+  ["N7 (DERIVED)", "a chain of term, username, read path and term", { terms: ["Orchid"], paths: PLANS }, "OrchiddevplansOrchid", "<private><user><read-dir><private>"],
+  ["N7 (DERIVED)", "a home path whose next character belongs to an address", {}, `see /home/dev${ADDR} now`, "see <email> now"],
+  ["N7 (DERIVED)", "an email-named read-dir after a hidden 'senior.' is still no match inside the longer address (L2 unchanged)", { terms: ["senior."], paths: [{ path: ADDR, label: DIR }] }, `mail senior.${ADDR} now`, "mail <email> now"],
+];
+
+const shownKey = (s) => String(s).replaceAll(KEY, "[key]").replaceAll(PEM_BODY, "[body]").replaceAll(at, "@").replaceAll("\n", " ");
+
+for (const [id, what, extra, text, exact] of N67_CASES) {
+  const opts = { ...OPTS, ...extra };
+  test(`${id}: ${what}: redact() gives '${shownKey(exact)}'`, () => {
+    const out = redact(text, opts);
+    assert.ok(out === exact, `got: ${shown(shownKey(out))}`);
+  });
+  test(`${id}: ${what}: redactArgs() gives '${shownKey(exact)}'`, () => {
+    const args = redactArgs({ command: text }, opts);
+    const out = (typeof args === "string" ? JSON.parse(args) : args).command;
+    assert.ok(out === exact, `got: ${shown(shownKey(out))}`);
+  });
+}
+
+test("N7 (DERIVED): a chain of 8,000 touching read paths that ends in a term is hidden whole in under 2 s", () => {
+  const n = 8000;
+  const t0 = process.hrtime.bigint();
+  const out = redact("plans".repeat(n) + "Orchid", { ...OPTS, terms: ["Orchid"], paths: PLANS });
+  const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+  assert.ok(out === DIR.repeat(n) + "<private>", `got ${out.length} characters: ${shown(out)}`);
+  assert.ok(ms < 2000, `took ${ms.toFixed(0)} ms`);
+});
+
+// N1, N6 and N7 property test. Texts are glued together from overlapping pieces; the check
 // finds every match itself, from the written rules only:
 //   email      local@domain.tld, longest run of address characters
 //   term       the literal text, any case, anywhere
 //   read path  the literal text; one that starts like an address does not count
 //              right after a character that can belong to an address (L2)
-//   home       the literal path, ending at the end of a path segment
-//   username   a whole word or path segment
+//   home       the literal path
+//   username   the literal name
+//   key        an sk- shape, or the value of an API_KEY=value inside a line
+// A read path or home path must not be followed by a word character, nor a
+// username followed or preceded by one, unless that character is covered by
+// another match (N7). Two matches that would each count only because of the
+// other are left out: starting from what is settled, neither is ever found.
 // Where the written rules leave it open whether something is a match (say a
 // path followed by "-"), the text is thrown away rather than judged.
 
 const LOCAL = /[A-Za-z0-9._%+-]/;
-const PROP_PATHS = [`/var/Orchid/${ADDR}`, ADDR, `client/${ADDR}`, "/var/Orchid", "/home/dev/plans", "/srv/Blue Orchid", `/home/dev/${ADDR}`];
-const PROP_TERMS = [`${ADDR} (Ops)`, `Contact ${ADDR}`, `Alex <${ADDR}>`, "Blue Orchid", "Orchid Lane", `${at}example.org`, "Lane dev", "dev plans", "Orchid/alex", "plans /home", "org (Ops) Blue", "see /var"];
-const PROP_FILL = ["senior.", "x", ".uk", " (Ops)", "(Ops)", "Contact ", "Orchid", "Blue ", " Lane", "see ", "mail ", "dev", " dev ", "/home/dev", "/home/dev/", "/notes.md", "/", " ", " ", ", ", " now ", "client/", "ORCHID LANE", "/var", ADDR, `senior.${ADDR}`, `${ADDR}.uk`];
+const PROP_PATHS = [`/var/Orchid/${ADDR}`, ADDR, `client/${ADDR}`, "/var/Orchid", "/home/dev/plans", "/srv/Blue Orchid", `/home/dev/${ADDR}`, "plans"];
+const PROP_TERMS = [`${ADDR} (Ops)`, `Contact ${ADDR}`, `Alex <${ADDR}>`, "Blue Orchid", "Orchid Lane", `${at}example.org`, "Lane dev", "dev plans", "Orchid/alex", "plans /home", "org (Ops) Blue", "see /var", "API_KEY=Blue", "Mn34 now"];
+const PROP_FILL = ["senior.", "x", ".uk", " (Ops)", "(Ops)", "Contact ", "Orchid", "Blue ", " Lane", "see ", "mail ", "dev", " dev ", "/home/dev", "/home/dev/", "/notes.md", "/", " ", " ", ", ", " now ", "client/", "ORCHID LANE", "/var", ADDR, `senior.${ADDR}`, `${ADDR}.uk`, KEY, ` ${KEY}`, "see x API_KEY=", "see x API_KEY=Blue", "plans"];
 
 // mulberry32: a small seeded generator, so every run builds the same texts.
 function rng(seed) {
@@ -451,24 +517,47 @@ function findMatches(text, { terms, paths }) {
   }
   const low = text.toLowerCase();
   for (const t of terms) for (const [s, e] of occurrences(low, t.toLowerCase())) add(s, e, "<private>");
+  if (/API_KEY=(?:\s|$)/.test(text)) return null;
+  for (const m of text.matchAll(/API_KEY=(\S+)/g)) add(m.index + 8, m.index + m[0].length, "<redacted>");
+  for (const m of text.matchAll(/sk-[A-Za-z0-9_-]{20,}/g)) {
+    const e = m.index + m[0].length;
+    if (/(?:^|[ ,/()<>])$/.test(text.slice(0, m.index))) add(m.index, e, "<redacted>");
+    else open.push([m.index, e]);
+  }
+
+  // Candidates whose neighbours decide: `sides` lists the neighbour positions.
+  let waiting = [];
   for (const { path: p, label } of paths) {
     for (const [s, e] of occurrences(low, p.toLowerCase())) {
       if (p === ADDR && s > 0 && LOCAL.test(text[s - 1])) continue;
-      if (text.slice(s, e) === p && /^(?:$|[ ,/()<>])/.test(text.slice(e))) add(s, e, label);
+      if (text.slice(s, e) === p) waiting.push({ s, e, kind: label, sides: [e] });
       else open.push([s, e]);
     }
   }
-  for (const [s, e] of occurrences(text, OPTS.home)) {
-    if (/(?:^|[ ,()<>])$/.test(text.slice(0, s)) && /^(?:$|[ ,/()<>])/.test(text.slice(e))) add(s, e, "~");
-    else open.push([s, e]);
+  for (const [s, e] of occurrences(text, OPTS.home)) waiting.push({ s, e, kind: "~", sides: [e] });
+  for (const [s, e] of occurrences(text, OPTS.user)) waiting.push({ s, e, kind: "<user>", sides: [s - 1, e] });
+  const free = (i) => /^[ ,/()<>]?$/.test(text[i] ?? "");
+  const word = (i) => /^[A-Za-z0-9]$/.test(text[i] ?? "");
+  const coveredBy = (list) => (i) => list.some((f) => f.s <= i && f.e > i);
+  for (let more = true; more; ) {
+    const covered = coveredBy(found);
+    const ready = waiting.filter((c) => c.sides.every((i) => free(i) || covered(i)));
+    waiting = waiting.filter((c) => !ready.includes(c));
+    for (const c of ready) add(c.s, c.e, c.kind);
+    more = ready.length > 0;
   }
-  for (const [s, e] of occurrences(text, OPTS.user)) {
-    const before = text[s - 1] ?? " ";
-    const next = text[e] ?? " ";
-    if (/[A-Za-z0-9]/.test(before) || /[A-Za-z0-9]/.test(next)) continue;
-    if (/[ ,()<>/]/.test(before) && /[ ,()<>/]/.test(next)) add(s, e, "<user>");
-    else open.push([s, e]);
+  // What is still waiting is no match if a plain word character stands next to
+  // it, unless only other waiting candidates or an unsettled character decide.
+  for (let more = true; more; ) {
+    const covered = coveredBy([...found, ...waiting]);
+    const kept = waiting.filter((c) => c.sides.every((i) => !word(i) || covered(i)));
+    more = kept.length < waiting.length;
+    waiting = kept;
   }
+  // Two that hold each other up are settled (neither is found); a neighbour
+  // such as "-" or "." is not.
+  const covered = coveredBy(found);
+  if (waiting.some((c) => c.sides.some((i) => !free(i) && !word(i) && !covered(i)))) open.push(...waiting.map((c) => [c.s, c.e]));
   // An unsettled candidate inside one settled match makes no difference.
   if (open.some(([s, e]) => !found.some((f) => f.s <= s && f.e >= e))) return null;
   return found;
@@ -486,7 +575,7 @@ function mergeStretches(found) {
   return out;
 }
 
-const MARKERS = /<(?:private|email|user|read-dir|read-file)>|~/g;
+const MARKERS = /<(?:redacted|private|email|user|read-dir|read-file)>|~/g;
 
 // True if every literal piece of `out` can be placed, in order, in the parts of
 // `text` that no match covers. A piece that cannot holds a covered character.
@@ -515,7 +604,9 @@ function onlyUncoveredTextLeft(out, text, stretches) {
 
 // The markers a merged stretch may get. A term that lies strictly inside an
 // address keeps the older rule (F4, H4), where <email> is also right.
+// A key shape in the stretch always gives <redacted> (N6).
 function allowedMarkers(st) {
+  if (st.matches.some((m) => m.kind === "<redacted>")) return ["<redacted>"];
   const longest = Math.max(...st.matches.map((m) => m.e - m.s));
   const byLength = st.matches.filter((m) => m.e - m.s === longest).map((m) => m.kind);
   const terms = st.matches.filter((m) => m.kind === "<private>");
@@ -569,13 +660,15 @@ function propertyCases() {
   return propCases;
 }
 
-const showCase = (c, name, out) => `seed ${PROP_SEED}, case ${c.n}, ${name}\n  text:  ${JSON.stringify(c.text)}\n  terms: ${JSON.stringify(c.opts.terms)}\n  paths: ${JSON.stringify(c.opts.paths)}\n  got:   ${JSON.stringify(out)}`;
+const showCase = (c, name, out) => shownKey(`seed ${PROP_SEED}, case ${c.n}, ${name}\n  text:  ${JSON.stringify(c.text)}\n  terms: ${JSON.stringify(c.opts.terms)}\n  paths: ${JSON.stringify(c.opts.paths)}\n  got:   ${JSON.stringify(out)}`);
 
 function runProperty(check) {
   const cases = propertyCases();
   assert.equal(cases.length, PROP_COUNT, "setup: too few usable texts were built");
   const overlapping = cases.filter((c) => c.stretches.some((s) => s.matches.length > 1)).length;
   assert.ok(overlapping > PROP_COUNT / 4, `setup: only ${overlapping} texts hold overlapping matches`);
+  const keyed = cases.filter((c) => c.stretches.some((s) => s.matches.length > 1 && s.matches.some((m) => m.kind === "<redacted>"))).length;
+  assert.ok(keyed > PROP_COUNT / 40, `setup: only ${keyed} texts hold a key shape that overlaps another match`);
   let bad = 0;
   let first = null;
   for (const c of cases) {
@@ -587,14 +680,14 @@ function runProperty(check) {
   assert.equal(bad, 0, bad ? `${bad} of ${cases.length} texts failed; shortest: ${showCase(first.c, first.name, first.out)}` : "");
 }
 
-test(`N1 (property, seed ${PROP_SEED}): no character covered by any match survives redact()`, () => {
+test(`N1, N6, N7 (property, seed ${PROP_SEED}): no character covered by any match survives redact()`, () => {
   runProperty((c) => {
     const out = redact(c.text, c.opts);
     return onlyUncoveredTextLeft(out, c.text, c.stretches) ? null : { name: "redact()", out };
   });
 });
 
-test(`N1 (property, seed ${PROP_SEED}): no character covered by any match survives redactArgs()`, () => {
+test(`N1, N6, N7 (property, seed ${PROP_SEED}): no character covered by any match survives redactArgs()`, () => {
   runProperty((c) => {
     const args = redactArgs({ command: c.text }, c.opts);
     const parsed = typeof args === "string" ? JSON.parse(args) : args;
@@ -602,7 +695,7 @@ test(`N1 (property, seed ${PROP_SEED}): no character covered by any match surviv
   });
 });
 
-test(`N1 (DERIVED, property, seed ${PROP_SEED}): redact() gives each merged stretch exactly one marker of the right kind and keeps all other text`, () => {
+test(`N1, N6, N7 (DERIVED, property, seed ${PROP_SEED}): redact() gives each merged stretch exactly one marker of the right kind and keeps all other text`, () => {
   runProperty((c) => {
     const out = redact(c.text, c.opts);
     return hasExpectedShape(out, c.text, c.stretches) ? null : { name: "redact()", out };
