@@ -1,4 +1,4 @@
-# sibling-review
+# review-trace
 
 A code-review agent that runs on either the Codex CLI or Claude Code, with every run traced in Sentry. I built it to test one prompt fix: after each serious finding, the reviewer searches the rest of the change for the same weakness ("siblings"). The traces show what each version of the reviewer did, how long it took and how many tokens it used.
 
@@ -24,7 +24,7 @@ Three versions ("arms"):
 | `oneprompt` | Pass 1 only. Use a prompt with `briefs/one-prompt-addon.txt` appended, so the sibling search happens inside the one review. |
 | `sibling` | Pass 1 with your prompt, then, if it reported any P0 or P1, pass 2 resumes the same Codex session and runs the sibling search. |
 
-Spans follow Sentry's AI agent conventions (`gen_ai.*`), so they show in Sentry's agent views. Each run also writes `pass1.md`, `pass1.jsonl` (and `pass2.*`) and `summary.json` to the output folder.
+Spans follow Sentry's AI agent conventions (`gen_ai.*`), so they show in Sentry's agent views. In Sentry, runs carry the tool's earlier name, `sibling-review`, as the pipeline name and release, so older and newer runs stay grouped together. Each run also writes `pass1.md`, `pass1.jsonl` (and `pass2.*`) and `summary.json` to the output folder.
 
 ## Run it
 

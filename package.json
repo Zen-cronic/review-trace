@@ -1,7 +1,7 @@
 {
-  "name": "sibling-review",
+  "name": "review-trace",
   "version": "1.0.0",
-  "description": "Code reviewer that searches for sibling bugs after each finding, traced in Sentry",
+  "description": "Code reviewer that runs on Codex CLI or Claude Code, with every run traced in Sentry",
   "scripts": {
     "review": "node --env-file=.env review.mjs",
     "check": "node --check review.mjs",

@@ -1,4 +1,4 @@
-// Sibling-search code reviewer, traced in Sentry.
+// review-trace: a code reviewer with every run traced in Sentry.
 // Pass 1 is a plain review by Codex or Claude Code. In the sibling arm, pass 2
 // resumes the same session and searches for other places with the same
 // weakness as each P0/P1.
