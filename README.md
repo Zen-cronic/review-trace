@@ -4,7 +4,7 @@ A code-review agent that runs on either the Codex CLI or Claude Code, with every
 
 ## What it does
 
-`review.mjs` runs Codex (`codex exec`, read-only sandbox) on a checkout with a review prompt you supply, and mirrors Codex's `--json` event stream into Sentry spans:
+`review.mjs` runs Codex (`codex exec`, read-only sandbox) on a checkout with a review prompt you supply, and mirrors Codex's `--json` event stream into Sentry spans (Claude Code works the same way, see "Engines"):
 
 ```
 review.run                         one run, tagged review.arm and review.run
@@ -21,21 +21,33 @@ Three versions ("arms"):
 | Arm | What runs |
 |---|---|
 | `plain` | Pass 1 only, with your review prompt. |
-| `oneprompt` | Pass 1 only. Use a prompt with `briefs/one-prompt-addon.txt` appended, so the sibling search happens inside the one review. |
-| `sibling` | Pass 1 with your prompt, then, if it reported any P0 or P1, pass 2 resumes the same Codex session and runs the sibling search. |
+| `oneprompt` | The one-prompt fix. Pass 1 only. Use a prompt with `briefs/one-prompt-addon.txt` appended, so the sibling search happens inside the one review. |
+| `sibling` | The two-pass version. Pass 1 with your prompt, then, if it reported any P0 or P1, pass 2 resumes the same Codex session and runs the sibling search. |
+
+Any other `--arm` value runs pass 1 only, like `plain`, under the label you gave.
 
 Spans follow Sentry's AI agent conventions (`gen_ai.*`), so they show in Sentry's agent views. In Sentry, runs carry the tool's earlier name, `sibling-review`, as the pipeline name and release, so older and newer runs stay grouped together. Each run also writes `pass1.md`, `pass1.jsonl` (and `pass2.*`) and `summary.json` to the output folder.
 
 ## Run it
 
-Needs Node 22 or later, the Codex CLI or Claude Code signed in (whichever engine you use), and a Sentry project with tracing.
+Needs Node 22.12 or later (the Sentry SDK's minimum on the 22 line), the Codex CLI or Claude Code signed in (whichever engine you use), and a Sentry project with tracing. Checked with Codex CLI 0.179.0 and Claude Code 2.1.354 on macOS. The script passes flags and reads event formats that can change between CLI versions.
 
 ```sh
 npm install
 cp .env.example .env   # then set SENTRY_DSN
-npm run review -- --arm plain --run P1 \
-  --target /path/to/checkout --brief /path/to/review-prompt.txt --out runs/P1
+npm run review -- --arm plain --run plain-1 \
+  --target /path/to/checkout --brief /path/to/review-prompt.txt --out runs/plain-1
 ```
+
+A run that went well ends with `done plain plain-1 trace <trace id>`, and that trace id finds the run in Sentry. A run with a failed pass ends with `failed ...` and a non-zero exit code.
+
+Required:
+
+- `--arm plain|oneprompt|sibling`: which version runs (see the table above).
+- `--run <label>`: a name for this run. It goes on every span as `review.run` and into the trace's name.
+- `--target <path>`: the checkout to review. The reviewer starts in this folder.
+- `--brief <path>`: the file that holds your review prompt (see "The review prompt" below).
+- `--out <path>`: the folder for the reports, event logs and `summary.json`. It is created if it is missing.
 
 Options:
 
@@ -45,12 +57,33 @@ Options:
 - `--read-dir <path>` (repeatable): an extra folder the Claude reviewer may read but not write, such as a spec folder. It must be an existing folder. Codex ignores it.
 - `--read-file <path>` (repeatable): one extra file the Claude reviewer may read but not write, such as a spec, without opening its folder. It must be an existing file. Codex ignores it.
 
-Environment (all optional except `SENTRY_DSN`, see `.env.example`):
+Environment (see `.env.example`). Only `SENTRY_DSN` is needed. The script does not check it: with it unset, a run does the whole review and sends nothing to Sentry.
 
+- `SENTRY_DSN`: the DSN of your Sentry project. Keep it in `.env`, which git ignores.
 - `CODEX_BIN`: path to `codex` when it is not on your PATH.
 - `CLAUDE_BIN`: path to `claude` when it is not on your PATH.
 - `SENTRY_ENVIRONMENT`: the Sentry environment for the run (default `development`), so test runs can be kept apart.
 - `SENTRY_DEBUG=1`: print the SDK's logs.
+
+### The review prompt
+
+No review prompt ships with the repo; `briefs/` holds only the one-prompt add-on. Your prompt has to ask for findings in a form the script can count: one `severity: P0`, `severity: P1` or `severity: P2` line per finding, or a heading that starts with the severity (`### P1 ...`). If it doesn't, the script counts 0 serious findings, so the `sibling` arm never starts pass 2 and quietly behaves like `plain`. A short prompt to start from:
+
+```text
+Review the last commit in this repository (git show HEAD) and the code it touches.
+Report only defects you can show. Do not report style.
+
+For each finding write:
+- severity: P0 | P1 | P2
+  file: <path>:<line>
+  what: <what is wrong, and an input or sequence of steps that shows it>
+
+P0 means data loss, a security hole or a crash on the main path. P1 means a real bug
+a user will hit. P2 means a likely defect on a less common path.
+Put anything you could not show under a "Questions" heading.
+```
+
+For the `oneprompt` arm, append the add-on to the same prompt: `cat review-prompt.txt briefs/one-prompt-addon.txt > review-prompt-oneprompt.txt`.
 
 ## Engines
 
@@ -75,13 +108,22 @@ Prompts, reports, tool arguments and tool results are sent as span attributes. E
 - key and token shapes (`sk-...`, `ghp_...`, `AKIA...`, `xox?-...`, PEM private keys) and the value given to any name that contains TOKEN, KEY, SECRET, PASSWORD or DSN become `<redacted>`, whether it is passed as `NAME=value` (also inside another setting or a URL query), as `--name value`, as a quoted JSON or object member, or in an `Authorization` header (`Bearer`, `Basic` or `token`), while a digits-only count under a name that ends in "tokens", such as `max_tokens=4000`, stays;
 - each line of `~/.config/agent-harness/private-terms.txt`, if that file exists, becomes `<private>` wherever it appears (case-insensitive; blank lines and `#` comments are skipped). Only a missing file means no terms. Any other error looking it up or reading it (for example a folder on its path that can't be entered) stops the run before Sentry starts or any reviewer runs, and nothing is sent.
 
+The Sentry SDK also sends this machine's host name with every event, as `server_name`, and the redaction above does not touch it. Set `SENTRY_NAME` to send another name instead.
+
 The local report and event files are written unredacted. Redaction catches common shapes, not everything, so still don't point the reviewer at code you can't send to Sentry.
 
 ## What I found
 
-On one change with a known bug, the sibling fix first looked like it worked: the plain reviewer missed the bug 3 of 3 times and the one-prompt fix caught it 3 of 3. A few hours later the plain reviewer caught it every time with the identical command. Run side by side (plain, one-prompt and two-pass started together, three rounds, scored blind), all three caught it 3 of 3. The fixes only added findings: 14 to 15 P1s for one-prompt and 23 to 26 for two-pass, against 10 to 12 for plain, and the two-pass version used about 4.1M tokens a run against 1.2M. A Sentry metric monitor on `max(gen_ai.usage.total_tokens)` flags any single agent pass over 2M tokens, which only the second pass crosses.
+On one change with a known bug, the sibling fix first looked like it worked: the plain reviewer missed the bug 3 of 3 times and the one-prompt fix caught it 3 of 3. A few hours later the plain reviewer caught it every time with the identical command. Run side by side (plain, one-prompt and two-pass started together, three rounds, scored blind), all three caught it 3 of 3. The fixes only added findings: 14 to 15 serious findings (P0 and P1) for one-prompt and 23 to 26 for two-pass, against 10 to 12 for plain, and the two-pass version used about 4.1M tokens a run against 1.2M. A Sentry metric monitor on `max(gen_ai.usage.total_tokens)` flags any single agent pass over 2M tokens, which only the second pass crosses.
 
 The lesson: run the baseline at the same time as every fix.
+
+### Reading the numbers
+
+- "Plain", "one-prompt" and "two-pass" are the `plain`, `oneprompt` and `sibling` arms. In Sentry the runs and spans carry the flag values, so the two-pass version shows as `sibling` and its second pass as `sibling_search`.
+- Token figures are Codex turn totals (see Known limits for what a turn total counts). "About 4.1M against 1.2M" is the average over the three side-by-side rounds. Single runs ranged from 0.96M to 1.57M for plain and from 3.84M to 4.45M for two-pass.
+- Dollar figures are Sentry's estimates, worked out from the model name and the token attributes on the spans. They are not a bill. In the same three rounds they came to $1.31 to $1.66 a run for plain, $1.59 to $1.64 for one-prompt and $4.24 to $4.61 for two-pass.
+- Finding counts were read from the report files. On older traces `review.serious_findings` can show 0 for reports that used `### P1` headings, because the script first counted only `severity:` lines. It counts both now.
 
 ## Known limits
 
