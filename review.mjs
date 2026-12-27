@@ -12,13 +12,13 @@ import { createInterface } from "node:readline";
 import { join, normalize as normalizePath, resolve as resolvePath } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { parseArgs } from "node:util";
-import { codexArgs, claudeArgs, claudeUsage, redact, redactArgs, resultText, seriousFindings, spanAttributes } from "./lib/engine.mjs";
+import { codexArgs, claudeArgs, opencodeArgs, opencodeUsage, reviewerEnv, claudeUsage, redact, redactArgs, resultText, seriousFindings, spanAttributes } from "./lib/engine.mjs";
 import { createEventLog } from "./lib/event-log.mjs";
 import { acquireLock } from "./lib/lock.mjs";
 
 const { values: opt } = parseArgs({
   options: {
-    engine: { type: "string", default: "codex" }, // codex | claude
+    engine: { type: "string", default: "codex" }, // codex | claude | opencode
     arm: { type: "string" }, // plain | oneprompt | sibling; only sibling runs pass 2
     run: { type: "string" },
     target: { type: "string" }, // checkout to review (cwd for the reviewer)
@@ -33,8 +33,9 @@ const { values: opt } = parseArgs({
 for (const k of ["arm", "run", "target", "brief", "out"]) {
   if (!opt[k]) throw new Error(`missing --${k}`);
 }
-const DEFAULT_MODEL = { codex: "gpt-6.3-astra", claude: "claude-opus-5-5" };
-if (!Object.hasOwn(DEFAULT_MODEL, opt.engine)) throw new Error(`--engine must be codex or claude, got ${opt.engine}`);
+const DEFAULT_MODEL = { codex: "gpt-6.3-astra", claude: "claude-opus-5-5", opencode: "opencode/deepseek-v4.1-flash-free" };
+if (!Object.hasOwn(DEFAULT_MODEL, opt.engine)) throw new Error(`--engine must be codex, claude or opencode, got ${opt.engine}`);
+if (opt.engine === "opencode" && opt.arm === "sibling") throw new Error("--engine opencode runs one pass only; use --arm plain or oneprompt");
 
 const ENGINE = opt.engine;
 // One absolute output folder, so the runner and a reviewer started in the
@@ -114,6 +115,7 @@ for (const f of opt["read-file"] || []) {
 }
 const CODEX = process.env.CODEX_BIN || "codex";
 const CLAUDE = process.env.CLAUDE_BIN || "claude";
+const OPENCODE = process.env.OPENCODE_BIN || "opencode";
 const MODEL = opt.model || DEFAULT_MODEL[ENGINE];
 const AGENT = "sibling-review";
 
@@ -266,7 +268,7 @@ const text = (role, content, n) => JSON.stringify([{ role, parts: [{ type: "text
 const ARM = red(opt.arm);
 const RUN = red(opt.run);
 const MODEL_ON_SPAN = red(MODEL);
-const PROVIDER = ENGINE === "claude" ? "anthropic" : "openai";
+const PROVIDER = { codex: "openai", claude: "anthropic", opencode: "opencode" }[ENGINE];
 
 // One conversation id per run, set on every span (R5, R10). Spans still open
 // when the id first arrives get it then.
@@ -811,6 +813,181 @@ function claudePass({ parent, passName, args, prompt, logFile, reportFile, progr
   });
 }
 
+// Run one OpenCode pass. Each model step becomes a chat span with its own
+// tokens, and each tool call a tool span with the times OpenCode recorded.
+// Some OpenCode versions can exit without the last step's token count; the
+// pass then still succeeds, and is marked review.usage_incomplete.
+function opencodePass({ parent, passName, args, logFile, reportFile, progress }) {
+  return new Promise((resolve) => {
+    const log = openEventLog(logFile, "opencode");
+    if (log.error) {
+      resolve(failedStart(log.error));
+      return;
+    }
+    const started = startChild(OPENCODE, args, { cwd: opt.target, env: reviewerEnv(process.env), stdio: ["ignore", "pipe", "pipe"] }, "opencode");
+    if (started.error) {
+      log.abandon();
+      resolve(failedStart(started.error));
+      return;
+    }
+    const { child } = started;
+    log.source = child.stdout;
+    let settleIfExited = () => {};
+    log.onError = () => {
+      stopChild(child);
+      settleIfExited();
+    };
+    const totals = { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0 };
+    let step = null; // the open model step: its span, text parts and first tool start
+    let last = null; // the newest step, open or ended
+    let idleSince = new Date();
+    let sessionId = null;
+    let toolCount = 0;
+    let eventError = null;
+    let stderr = "";
+
+    const openStep = () => {
+      const span = track(
+        Sentry.startInactiveSpan({
+          op: "gen_ai.chat",
+          name: `chat ${MODEL_ON_SPAN}`,
+          parentSpan: parent,
+          startTime: idleSince,
+          attributes: {
+            "gen_ai.operation.name": "chat",
+            "gen_ai.provider.name": PROVIDER,
+            "gen_ai.request.model": MODEL_ON_SPAN,
+            "gen_ai.response.model": MODEL_ON_SPAN,
+            "gen_ai.agent.name": passName,
+            ...runAttrs(),
+          },
+        }),
+      );
+      step = { span, texts: [], firstTool: null, reason: null };
+      last = step;
+    };
+    // The model's own time ends when its first tool starts.
+    const closeStep = (at) => {
+      if (!step) return;
+      finish(step.span, step.firstTool && step.firstTool < at ? step.firstTool : at);
+      step = null;
+      idleSince = at;
+    };
+    const onTool = (part, at) => {
+      if (!step) openStep();
+      const state = part.state || {};
+      const time = part.time || {};
+      const from = typeof time.start === "number" ? new Date(time.start) : at;
+      const to = typeof time.end === "number" ? new Date(time.end) : at;
+      if (!step.firstTool || from < step.firstTool) step.firstTool = from;
+      const span = track(
+        Sentry.startInactiveSpan({
+          op: "gen_ai.execute_tool",
+          name: `execute_tool ${red(part.tool)}`,
+          parentSpan: parent,
+          startTime: from,
+          attributes: {
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": red(part.tool),
+            "gen_ai.tool.type": "function",
+            "gen_ai.provider.name": PROVIDER,
+            "gen_ai.agent.name": passName,
+            "gen_ai.tool.call.id": red(part.id),
+            "gen_ai.tool.call.arguments": safeArgs(state.input ?? {}, 2000),
+            "gen_ai.tool.call.result": safe(state.output ?? state.error ?? "", 2000),
+            ...runAttrs(),
+          },
+        }),
+      );
+      const exit = state.metadata?.metadata?.exit;
+      if (typeof exit === "number") span.setAttribute("tool.exit_code", exit);
+      if (state.status === "error") span.setStatus({ code: 2, message: "tool error" });
+      else if (exit) span.setStatus({ code: 2, message: `exit ${exit}` });
+      finish(span, to);
+      toolCount++;
+      progress.toolCount = toolCount;
+    };
+
+    const rl = eventLines(child.stdout);
+    rl.on("line", (line) => {
+      // After a stop signal the pass records nothing more.
+      if (stopping) return;
+      log.write(line);
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (!ev || typeof ev !== "object") return;
+      const at = typeof ev.timestamp === "number" ? new Date(ev.timestamp) : new Date();
+      if (!sessionId && typeof ev.sessionID === "string") {
+        sessionId = ev.sessionID;
+        progress.threadId = sessionId;
+        learnConversation(sessionId);
+      }
+      const part = ev.part || {};
+      if (ev.type === "step_start") {
+        closeStep(at);
+        openStep();
+      } else if (ev.type === "text") {
+        if (!step) openStep();
+        if (typeof part.text === "string") step.texts.push(part.text);
+      } else if (ev.type === "tool_use") onTool(part, at);
+      else if (ev.type === "step_finish") {
+        if (!step) openStep();
+        step.reason = part.reason || "unknown";
+        const u = opencodeUsage(part.tokens);
+        for (const k of Object.keys(totals)) totals[k] += u[k];
+        step.span.setAttribute("gen_ai.usage.input_tokens", u.input_tokens);
+        step.span.setAttribute("gen_ai.usage.cache_read.input_tokens", u.cached_input_tokens);
+        step.span.setAttribute("gen_ai.usage.output_tokens", u.output_tokens);
+        step.span.setAttribute("gen_ai.usage.reasoning.output_tokens", u.reasoning_output_tokens);
+        step.span.setAttribute("gen_ai.usage.total_tokens", u.input_tokens + u.output_tokens);
+        closeStep(at);
+      } else if (ev.type === "error") eventError = "opencode reported an error";
+    });
+    child.stderr.on("data", (d) => {
+      stderr = (stderr + d).slice(-4000);
+    });
+    let settled = false;
+    let startError = null;
+    child.on("error", (e) => {
+      startError = `opencode failed to start (${e.code || "error"})`;
+      if (child.pid === undefined) done(null);
+    });
+    child.on("close", (code) => done(code));
+    settleIfExited = settleFailedAfterExit(child, log, done);
+    function done(code) {
+      if (settled) return;
+      settled = true;
+      if (stopping) return;
+      const usageComplete = Boolean(last) && last.reason !== null;
+      closeStep(new Date());
+      if (!usageComplete) parent.setAttribute("review.usage_incomplete", true);
+      // The report is the text of the last step.
+      const report = last ? last.texts.join("\n") : "";
+      let reportError = null;
+      try {
+        writeFileSync(reportFile, report);
+      } catch (e) {
+        reportError = `opencode report cannot be written (${e.code || "error"})`;
+      }
+      if (code !== 0 && stderr) console.error(red(stderr.trim()));
+      let error = null;
+      if (startError) error = startError;
+      else if (log.error) error = log.error;
+      else if (reportError) error = reportError;
+      else if (code !== 0) error = `opencode exit ${code}`;
+      else if (eventError) error = eventError;
+      else if (!report.trim()) error = "opencode wrote no report";
+      else if (usageComplete && last.reason !== "stop") error = `opencode stopped early (${red(last.reason)})`;
+      const usage = { ...totals, complete: usageComplete };
+      log.end(() => resolve({ code, threadId: sessionId, usage, toolCount, report, costUsd: null, error: error || log.error }));
+    }
+  });
+}
+
 // Once a stop signal has come, the run goes no further: finishInterrupted
 // ends it and exits.
 const halted = () => new Promise(() => {});
@@ -869,6 +1046,9 @@ function runPass({ parent, passName, prompt, resumeId, n }) {
   currentPass = progress;
   if (ENGINE === "claude") {
     return claudePass({ parent, passName, prompt, progress, args: claudeArgs({ target: TARGET_REAL, model: MODEL, resumeId, readDirs: READ_DIRS, readFiles: READ_FILES }), ...files });
+  }
+  if (ENGINE === "opencode") {
+    return opencodePass({ parent, passName, progress, args: opencodeArgs({ model: MODEL, prompt }), ...files });
   }
   return codexPass({
     parent,

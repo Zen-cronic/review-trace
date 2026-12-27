@@ -51,7 +51,7 @@ Required:
 
 Options:
 
-- `--engine codex|claude` (default `codex`): which CLI does the review. See "Engines" below.
+- `--engine codex|claude|opencode` (default `codex`): which CLI does the review. See "Engines" below. OpenCode runs one pass only, so not with `--arm sibling`.
 - `--model`: the model. Default `gpt-6.3-astra` for Codex and `claude-opus-5-5` for Claude Code.
 - `--effort` (default `high`): Codex reasoning effort. Claude Code ignores it.
 - `--read-dir <path>` (repeatable): an extra folder the Claude reviewer may read but not write, such as a spec folder. It must be an existing folder. Codex ignores it.
@@ -62,6 +62,7 @@ Environment (see `.env.example`). Only `SENTRY_DSN` is needed. The script does n
 - `SENTRY_DSN`: the DSN of your Sentry project. Keep it in `.env`, which git ignores.
 - `CODEX_BIN`: path to `codex` when it is not on your PATH.
 - `CLAUDE_BIN`: path to `claude` when it is not on your PATH.
+- `OPENCODE_BIN`: path to `opencode`, or to a wrapper script that runs it in a sandbox. OpenCode has no read-only sandbox of its own, and this script does not add one.
 - `SENTRY_ENVIRONMENT`: the Sentry environment for the run (default `development`), so test runs can be kept apart.
 - `SENTRY_DEBUG=1`: print the SDK's logs.
 
