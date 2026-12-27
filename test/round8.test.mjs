@@ -446,8 +446,9 @@ test("J1: with a real clock, a try that ends 1 ms before waitMs is not followed 
     assert.equal(killed, false, `round ${round}: acquireLock did not return within 5 s with waitMs ${waitMs}`);
     assert.ok(outcome, `round ${round}: the child printed no outcome: ${stderr}`);
     assert.notEqual(outcome.result, "handle", `round ${round}: acquireLock got the lock past a guard it did not create`);
-    const held = lockCalls(outcome).find((c) => c.p.endsWith(`/${GUARD}`));
-    if (held && held.t > waitMs) {
+    // A second guard call is a second try, and fails below however late it is.
+    const guardCalls = lockCalls(outcome).filter((c) => c.p.endsWith(`/${GUARD}`));
+    if (guardCalls.length === 1 && guardCalls[0].t > waitMs) {
       overran += 1;
       assert.ok(overran <= 40, "the machine is too busy for this test: the held call woke up late 40 times");
       round -= 1;

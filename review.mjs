@@ -123,6 +123,9 @@ for (const f of opt["read-file"] || []) {
 let SPEC = null;
 if (opt.spec !== undefined) {
   try {
+    const st = statSync(opt.spec);
+    if (!st.isFile()) throw Object.assign(new Error(), { code: "not a regular file" });
+    if (st.size > 5 * 1024 * 1024) throw Object.assign(new Error(), { code: "larger than 5 MB" });
     const sha = createHash("sha256").update(readFileSync(opt.spec)).digest("hex").slice(0, 12);
     SPEC = { name: basename(opt.spec), sha };
   } catch (e) {

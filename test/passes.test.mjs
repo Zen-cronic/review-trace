@@ -41,7 +41,7 @@ else {
   if (report === null) process.exit(1);
   fs.writeFileSync(argv[argv.indexOf("-o") + 1], report);
   say({ type: "item.completed", item: { id: "m", type: "agent_message", text: report } });
-  if (!silent.includes("usage")) say({ type: "turn.completed", usage: { input_tokens: 100 * calls.length, cached_input_tokens: 0, output_tokens: 10 * calls.length } });
+  if (!silent.includes("usage")) say({ type: "turn.completed", usage: silent.includes("counts") ? {} : { input_tokens: 100 * calls.length, cached_input_tokens: 0, output_tokens: 10 * calls.length } });
 }
 `, { mode: 0o755 });
   const bodies = [];
@@ -72,11 +72,11 @@ else {
 
 // The attributes of each agent span that reached Sentry, in start order. The
 // SDK sends spans either inside a transaction or as a list of their own.
-const agentSpans = (r) =>
+const agentSpans = (r) => spanData(r).filter((d) => d["gen_ai.operation.name"] === "invoke_agent");
+const spanData = (r) =>
   r.sent.split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l))
     .flatMap((o) => o.spans ?? (Array.isArray(o.items) ? o.items : []))
     .map((s) => ({ start: s.start_timestamp, data: s.data ?? Object.fromEntries(Object.entries(s.attributes ?? {}).map(([k, v]) => [k, v?.value ?? v])) }))
-    .filter((s) => s.data["gen_ai.operation.name"] === "invoke_agent")
     .sort((x, y) => x.start - y.start)
     .map((s) => s.data);
 
@@ -103,6 +103,7 @@ test("--passes 4 resumes the session with the same prompt each time and keeps ev
     assert.ok(r.files.includes(`pass${n}.md`) && r.files.includes(`pass${n}.jsonl`));
   }
   assert.deepEqual(agentSpans(r).map((d) => d["review.pass"]), [1, 2, 3, 4]);
+  assert.deepEqual(spanData(r).map((d) => d["gen_ai.usage.input_tokens"]).filter((n) => n !== undefined), [100, 100, 100, 100]);
 });
 
 test("a failed pass or one with nothing serious stops the run there", async () => {
@@ -144,7 +145,8 @@ test("--spec puts the spec's name and fingerprint on the trace and in the summar
     assert.equal(r.code, 0, r.stderr);
     const sha = createHash("sha256").update(text).digest("hex").slice(0, 12);
     assert.deepEqual(r.summary.spec, { name: "spec.md", sha });
-    assert.ok(r.sent.includes(sha), "the fingerprint reaches Sentry");
+    assert.ok(spanData(r).length >= 2);
+    for (const d of spanData(r)) assert.deepEqual([d["review.spec"], d["review.spec_sha"]], ["spec.md", sha]);
     assert.ok(!r.sent.includes("UNIQUE-SPEC-TEXT"), "the spec's text does not");
     seen.push(sha);
   }
@@ -154,7 +156,9 @@ test("--spec puts the spec's name and fingerprint on the trace and in the summar
 });
 
 test("a --spec that cannot be read stops the run before any reviewer starts", async () => {
-  for (const bad of ["/no/such/spec.md", os.tmpdir()]) {
+  const big = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rt-spec-")), "big.md");
+  fs.writeFileSync(big, Buffer.alloc(5 * 1024 * 1024 + 1));
+  for (const bad of ["/no/such/spec.md", os.tmpdir(), "/dev/zero", big]) {
     const r = await run([finding(1)], ["--spec", bad]);
     assert.equal(r.code, 2);
     assert.match(r.stderr, /--spec/);
@@ -176,6 +180,12 @@ test("a pass that prints no session id leaves the newest known one in use", asyn
 test("after a pass with no token count, the next pass's tokens are marked unknown, not counted again", async () => {
   const r = await run([finding(1), finding(2), finding(3), finding(4)], ["--passes", "4"], { silent: { 2: ["usage"] } });
   assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual([1, 2, 3, 4].map((n) => r.summary[`pass${n}`].usage?.input_tokens ?? null), [100, null, null, 100]);
+  assert.deepEqual(agentSpans(r).map((d) => d["review.usage_incomplete"] ?? false), [false, true, true, false]);
+});
+
+test("an empty token count is treated as a missing one", async () => {
+  const r = await run([finding(1), finding(2), finding(3), finding(4)], ["--passes", "4"], { silent: { 2: ["counts"] } });
   assert.deepEqual([1, 2, 3, 4].map((n) => r.summary[`pass${n}`].usage?.input_tokens ?? null), [100, null, null, 100]);
   assert.deepEqual(agentSpans(r).map((d) => d["review.usage_incomplete"] ?? false), [false, true, true, false]);
 });
