@@ -564,6 +564,7 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile, progre
       // Codex reports tokens per turn, not per request, so they go on the last model span.
       const target = chat || lastChat;
       const usage = passUsage(lastUsage, usageBefore);
+      if (!usage) parent.setAttribute("review.usage_incomplete", true);
       if (target && usage) {
         const u = usage;
         target.setAttribute("gen_ai.usage.input_tokens", u.input_tokens);
@@ -1109,7 +1110,7 @@ const passSummary = (p, withThread) =>
 const passSummaries = () => Object.fromEntries(Object.entries(passResults).map(([key, p]) => [key, passSummary(p, key === "pass1")]));
 
 const writeSummary = (traceId, passes, extra = {}) =>
-  writeFileSync(join(OUT, "summary.json"), JSON.stringify({ arm: opt.arm, run: opt.run, engine: ENGINE, traceId, ...(SPEC ? { spec: SPEC } : {}), ...extra, ...passes }, null, 2));
+  writeFileSync(join(OUT, "summary.json"), JSON.stringify({ arm: opt.arm, run: opt.run, engine: ENGINE, traceId, ...(SPEC ? { spec: { ...SPEC, name: red(SPEC.name) } } : {}), ...extra, ...passes }, null, 2));
 
 // After a stop signal, once the reviewer has exited (its pipes are not
 // waited for, and are closed here): every span still open (tool and chat spans
@@ -1195,9 +1196,10 @@ const result = await Sentry.startSpan(
   async (root) => {
     runSpan = root;
     track(root, "run");
-    const p1 = await agentSpan("reviewer", briefText, (span) =>
-      runPass({ parent: span, passName: "reviewer", prompt: briefText, n: 1 }),
-    );
+    const p1 = await agentSpan("reviewer", briefText, (span) => {
+      span.setAttribute("review.pass", 1);
+      return runPass({ parent: span, passName: "reviewer", prompt: briefText, n: 1 });
+    });
     passResults.pass1 = p1;
     if (stopping) return halted();
     const out = {};
@@ -1206,10 +1208,11 @@ const result = await Sentry.startSpan(
     root.setAttribute("review.pass1_serious", serious);
     // Each later pass resumes the session and repeats the search over the newest report.
     let prev = p1;
+    let resumeId = p1.threadId;
     for (let n = 2; n <= PASSES; n++) {
       const found = prev.error ? 0 : seriousFindings(prev.report);
-      const resumeId = prev.threadId || p1.threadId;
-      const usageBefore = prev.sessionUsage;
+      resumeId = prev.threadId || resumeId;
+      const usageBefore = prev.sessionUsage ?? null;
       if (found === 0 || !resumeId) break;
       prev = await agentSpan("sibling_search", SIBLING_PROMPT, async (span) => {
         span.setAttribute("review.pass", n);

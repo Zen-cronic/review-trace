@@ -13,12 +13,17 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const finding = (n) => Array.from({ length: n }, (_, i) => `- severity: P1\n  file: a.mjs:${i + 1}\n  what: bug ${i + 1}\n`).join("");
 
-// reports[i] is what the fake writes on call i; an Error there makes the call exit 1.
-async function run(reports, extra = [], { signalOn = null } = {}) {
+// reports[i] is what the fake writes on call i; null makes the call exit 1.
+// silent lists what a call leaves out of its events, such as { 2: ["usage"] }.
+async function run(reports, extra = [], { signalOn = null, silent = {}, terms = null } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rt-passes-")));
   const p = (...n) => path.join(dir, ...n);
   fs.mkdirSync(p("app"));
   fs.writeFileSync(p("brief.txt"), "Review it.");
+  if (terms) {
+    fs.mkdirSync(p(".config", "agent-harness"), { recursive: true });
+    fs.writeFileSync(p(".config", "agent-harness", "private-terms.txt"), terms);
+  }
   fs.writeFileSync(p("reports.json"), JSON.stringify(reports));
   fs.writeFileSync(p("fake.mjs"), `#!${process.execPath}
 import fs from "node:fs";
@@ -28,14 +33,15 @@ const report = JSON.parse(fs.readFileSync(${JSON.stringify(p("reports.json"))}, 
 calls.push(argv);
 fs.writeFileSync(${JSON.stringify(p("calls.json"))}, JSON.stringify(calls));
 const say = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
-say({ type: "thread.started", thread_id: "thread-" + calls.length });
+const silent = (${JSON.stringify(silent)})[calls.length] ?? [];
+if (!silent.includes("thread")) say({ type: "thread.started", thread_id: "thread-" + calls.length });
 say({ type: "turn.started" });
 if (calls.length === ${JSON.stringify(signalOn)}) { process.kill(process.ppid, "SIGTERM"); setTimeout(() => {}, 20000); }
 else {
   if (report === null) process.exit(1);
   fs.writeFileSync(argv[argv.indexOf("-o") + 1], report);
   say({ type: "item.completed", item: { id: "m", type: "agent_message", text: report } });
-  say({ type: "turn.completed", usage: { input_tokens: 100 * calls.length, cached_input_tokens: 0, output_tokens: 10 * calls.length } });
+  if (!silent.includes("usage")) say({ type: "turn.completed", usage: { input_tokens: 100 * calls.length, cached_input_tokens: 0, output_tokens: 10 * calls.length } });
 }
 `, { mode: 0o755 });
   const bodies = [];
@@ -64,6 +70,16 @@ else {
   return result;
 }
 
+// The attributes of each agent span that reached Sentry, in start order. The
+// SDK sends spans either inside a transaction or as a list of their own.
+const agentSpans = (r) =>
+  r.sent.split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l))
+    .flatMap((o) => o.spans ?? (Array.isArray(o.items) ? o.items : []))
+    .map((s) => ({ start: s.start_timestamp, data: s.data ?? Object.fromEntries(Object.entries(s.attributes ?? {}).map(([k, v]) => [k, v?.value ?? v])) }))
+    .filter((s) => s.data["gen_ai.operation.name"] === "invoke_agent")
+    .sort((x, y) => x.start - y.start)
+    .map((s) => s.data);
+
 test("without --passes the sibling arm still runs two passes", async () => {
   const r = await run([finding(1), finding(2), finding(3)]);
   assert.equal(r.code, 0, r.stderr);
@@ -86,7 +102,7 @@ test("--passes 4 resumes the session with the same prompt each time and keeps ev
     assert.equal(r.summary[`pass${n}`].usage.output_tokens, 10);
     assert.ok(r.files.includes(`pass${n}.md`) && r.files.includes(`pass${n}.jsonl`));
   }
-  assert.ok(r.sent.includes("review.pass"), "the pass number is not on the spans");
+  assert.deepEqual(agentSpans(r).map((d) => d["review.pass"]), [1, 2, 3, 4]);
 });
 
 test("a failed pass or one with nothing serious stops the run there", async () => {
@@ -150,4 +166,27 @@ test("without --spec nothing about a spec is recorded", async () => {
   const r = await run(["No findings."]);
   assert.ok(!("spec" in r.summary));
   assert.ok(!r.sent.includes("review.spec"));
+});
+
+test("a pass that prints no session id leaves the newest known one in use", async () => {
+  const r = await run([finding(1), finding(2), finding(3), finding(4)], ["--passes", "4"], { silent: { 3: ["thread"] } });
+  assert.deepEqual(r.calls.slice(1).map((argv) => argv[2]), ["thread-1", "thread-2", "thread-2"]);
+});
+
+test("after a pass with no token count, the next pass's tokens are marked unknown, not counted again", async () => {
+  const r = await run([finding(1), finding(2), finding(3), finding(4)], ["--passes", "4"], { silent: { 2: ["usage"] } });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual([1, 2, 3, 4].map((n) => r.summary[`pass${n}`].usage?.input_tokens ?? null), [100, null, null, 100]);
+  assert.deepEqual(agentSpans(r).map((d) => d["review.usage_incomplete"] ?? false), [false, true, true, false]);
+});
+
+test("a private term in the spec's file name is hidden in the summary too", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rt-spec-"));
+  const spec = path.join(dir, "Orchid.md");
+  fs.writeFileSync(spec, "Rule A.");
+  const r = await run(["No findings."], ["--spec", spec], { terms: "Orchid\n" });
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(!JSON.stringify(r.summary).includes("Orchid"));
+  assert.ok(!r.sent.includes("Orchid"));
+  fs.rmSync(dir, { recursive: true, force: true });
 });
