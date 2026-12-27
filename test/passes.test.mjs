@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import zlib from "node:zlib";
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -115,4 +116,38 @@ test("--passes takes a whole number from 2 to 9, and only with the sibling arm",
     assert.equal(r.calls.length, 0);
     assert.match(r.stderr, /--passes/);
   }
+});
+
+test("--spec puts the spec's name and fingerprint on the trace and in the summary, not its text", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rt-spec-"));
+  const spec = path.join(dir, "spec.md");
+  const seen = [];
+  for (const text of ["Rule A. UNIQUE-SPEC-TEXT", "Rule A. UNIQUE-SPEC-TEXT", "Rule B. UNIQUE-SPEC-TEXT"]) {
+    fs.writeFileSync(spec, text);
+    const r = await run(["No findings."], ["--spec", spec]);
+    assert.equal(r.code, 0, r.stderr);
+    const sha = createHash("sha256").update(text).digest("hex").slice(0, 12);
+    assert.deepEqual(r.summary.spec, { name: "spec.md", sha });
+    assert.ok(r.sent.includes(sha), "the fingerprint reaches Sentry");
+    assert.ok(!r.sent.includes("UNIQUE-SPEC-TEXT"), "the spec's text does not");
+    seen.push(sha);
+  }
+  assert.equal(seen[0], seen[1]);
+  assert.notEqual(seen[1], seen[2]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a --spec that cannot be read stops the run before any reviewer starts", async () => {
+  for (const bad of ["/no/such/spec.md", os.tmpdir()]) {
+    const r = await run([finding(1)], ["--spec", bad]);
+    assert.equal(r.code, 2);
+    assert.match(r.stderr, /--spec/);
+    assert.equal(r.calls.length, 0);
+  }
+});
+
+test("without --spec nothing about a spec is recorded", async () => {
+  const r = await run(["No findings."]);
+  assert.ok(!("spec" in r.summary));
+  assert.ok(!r.sent.includes("review.spec"));
 });

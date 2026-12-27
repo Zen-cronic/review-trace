@@ -14,6 +14,7 @@ npm run review -- --arm plain --run plain-1 \
 | `--target` | Yes | The folder to review. |
 | `--brief` | Yes | The file that holds your review prompt. |
 | `--out` | Yes | The folder for reports and logs. It is created if missing. |
+| `--spec` | No | The spec your prompt points at. Its file name and a short fingerprint go on every span as `review.spec` and `review.spec_sha`, so you can see in Sentry when two runs read different specs. Its text is not sent this way. |
 | `--engine` | No | `codex` (default), `claude` or `opencode`. OpenCode runs one pass only, so it refuses `--arm sibling`. |
 | `--passes` | No | With `--arm sibling`: how many passes in all, 2 (default) to 9. Each one repeats the same search in the same session. |
 | `--model` | No | Default `gpt-6.3-astra` for Codex, `claude-opus-5-5` for Claude Code, `opencode/deepseek-v4.1-flash-free` for OpenCode. |

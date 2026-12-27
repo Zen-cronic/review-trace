@@ -6,10 +6,11 @@
 // and model responses become chat spans. Text goes through redact() before it
 // is put on a span.
 import * as Sentry from "@sentry/node";
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync, mkdirSync, rmSync, createWriteStream, openSync, statSync, realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { join, normalize as normalizePath, resolve as resolvePath } from "node:path";
+import { basename, join, normalize as normalizePath, resolve as resolvePath } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { parseArgs } from "node:util";
 import { codexArgs, claudeArgs, passUsage, opencodeArgs, opencodeUsage, reviewerEnv, claudeUsage, redact, redactArgs, resultText, seriousFindings, spanAttributes } from "./lib/engine.mjs";
@@ -25,6 +26,7 @@ const { values: opt } = parseArgs({
     target: { type: "string" }, // checkout to review (cwd for the reviewer)
     brief: { type: "string" }, // pass-1 prompt file
     out: { type: "string" }, // folder for reports and event logs
+    spec: { type: "string" }, // the spec the brief points at; only its name and fingerprint are recorded
     model: { type: "string" }, // default depends on the engine
     effort: { type: "string", default: "high" }, // Codex only
     "read-dir": { type: "string", multiple: true }, // extra read-only folder for Claude; repeatable
@@ -115,6 +117,18 @@ for (const f of opt["read-file"] || []) {
   }
   notePath(f, real, "<read-file>");
   if (!READ_FILES.includes(real)) READ_FILES.push(real);
+}
+// The spec's fingerprint goes on every span, so runs that read different specs
+// can be told apart in Sentry. Its text is never sent.
+let SPEC = null;
+if (opt.spec !== undefined) {
+  try {
+    const sha = createHash("sha256").update(readFileSync(opt.spec)).digest("hex").slice(0, 12);
+    SPEC = { name: basename(opt.spec), sha };
+  } catch (e) {
+    console.error(`--spec file cannot be read (${e.code || "error"}); stopping before any reviewer starts`);
+    process.exit(2);
+  }
 }
 const CODEX = process.env.CODEX_BIN || "codex";
 const CLAUDE = process.env.CLAUDE_BIN || "claude";
@@ -279,7 +293,10 @@ const PROVIDER = { codex: "openai", claude: "anthropic", opencode: "opencode" }[
 // "step" (chat and tool spans), so an interrupted run can end them all.
 let conversationId = null;
 const liveSpans = new Map();
-const runAttrs = () => spanAttributes({ arm: ARM, run: RUN, engine: ENGINE, conversationId });
+const runAttrs = () => ({
+  ...spanAttributes({ arm: ARM, run: RUN, engine: ENGINE, conversationId }),
+  ...(SPEC ? { "review.spec": red(SPEC.name), "review.spec_sha": SPEC.sha } : {}),
+});
 const track = (span, kind = "step") => {
   liveSpans.set(span, kind);
   return span;
@@ -1092,7 +1109,7 @@ const passSummary = (p, withThread) =>
 const passSummaries = () => Object.fromEntries(Object.entries(passResults).map(([key, p]) => [key, passSummary(p, key === "pass1")]));
 
 const writeSummary = (traceId, passes, extra = {}) =>
-  writeFileSync(join(OUT, "summary.json"), JSON.stringify({ arm: opt.arm, run: opt.run, engine: ENGINE, traceId, ...extra, ...passes }, null, 2));
+  writeFileSync(join(OUT, "summary.json"), JSON.stringify({ arm: opt.arm, run: opt.run, engine: ENGINE, traceId, ...(SPEC ? { spec: SPEC } : {}), ...extra, ...passes }, null, 2));
 
 // After a stop signal, once the reviewer has exited (its pipes are not
 // waited for, and are closed here): every span still open (tool and chat spans
