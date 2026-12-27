@@ -41,7 +41,7 @@ else {
   if (report === null) process.exit(1);
   fs.writeFileSync(argv[argv.indexOf("-o") + 1], report);
   say({ type: "item.completed", item: { id: "m", type: "agent_message", text: report } });
-  if (!silent.includes("usage")) say({ type: "turn.completed", usage: silent.includes("counts") ? {} : { input_tokens: 100 * calls.length, cached_input_tokens: 0, output_tokens: 10 * calls.length } });
+  if (!silent.includes("usage")) say({ type: "turn.completed", usage: silent.includes("counts") ? {} : silent.includes("output") ? { input_tokens: 100 * calls.length } : { input_tokens: 100 * calls.length, cached_input_tokens: 0, output_tokens: 10 * calls.length } });
 }
 `, { mode: 0o755 });
   const bodies = [];
@@ -188,6 +188,11 @@ test("an empty token count is treated as a missing one", async () => {
   const r = await run([finding(1), finding(2), finding(3), finding(4)], ["--passes", "4"], { silent: { 2: ["counts"] } });
   assert.deepEqual([1, 2, 3, 4].map((n) => r.summary[`pass${n}`].usage?.input_tokens ?? null), [100, null, null, 100]);
   assert.deepEqual(agentSpans(r).map((d) => d["review.usage_incomplete"] ?? false), [false, true, true, false]);
+});
+
+test("a token count with no output figure is treated as a missing one", async () => {
+  const r = await run([finding(1), finding(2), finding(3), finding(4)], ["--passes", "4"], { silent: { 2: ["output"] } });
+  assert.deepEqual([1, 2, 3, 4].map((n) => r.summary[`pass${n}`].usage?.output_tokens ?? null), [10, null, null, 10]);
 });
 
 test("a private term in the spec's file name is hidden in the summary too", async () => {

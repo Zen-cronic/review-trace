@@ -8,7 +8,7 @@
 import * as Sentry from "@sentry/node";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync, mkdirSync, rmSync, createWriteStream, openSync, statSync, realpathSync } from "node:fs";
+import { closeSync, readFileSync, readSync, writeFileSync, mkdirSync, rmSync, createWriteStream, openSync, statSync, realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { basename, join, normalize as normalizePath, resolve as resolvePath } from "node:path";
 import { homedir, userInfo } from "node:os";
@@ -123,10 +123,19 @@ for (const f of opt["read-file"] || []) {
 let SPEC = null;
 if (opt.spec !== undefined) {
   try {
-    const st = statSync(opt.spec);
-    if (!st.isFile()) throw Object.assign(new Error(), { code: "not a regular file" });
-    if (st.size > 5 * 1024 * 1024) throw Object.assign(new Error(), { code: "larger than 5 MB" });
-    const sha = createHash("sha256").update(readFileSync(opt.spec)).digest("hex").slice(0, 12);
+    if (!statSync(opt.spec).isFile()) throw Object.assign(new Error(), { code: "not a regular file" });
+    // Read at most one byte past the limit, so a file that grows meanwhile is refused too.
+    const limit = 5 * 1024 * 1024;
+    const buf = Buffer.alloc(limit + 1);
+    const fd = openSync(opt.spec, "r");
+    let size = 0;
+    try {
+      for (let n; size <= limit && (n = readSync(fd, buf, size, buf.length - size, null)) > 0; ) size += n;
+    } finally {
+      closeSync(fd);
+    }
+    if (size > limit) throw Object.assign(new Error(), { code: "larger than 5 MB" });
+    const sha = createHash("sha256").update(buf.subarray(0, size)).digest("hex").slice(0, 12);
     SPEC = { name: basename(opt.spec), sha };
   } catch (e) {
     console.error(`--spec file cannot be read (${e.code || "error"}); stopping before any reviewer starts`);
