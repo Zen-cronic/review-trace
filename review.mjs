@@ -840,6 +840,7 @@ function opencodePass({ parent, passName, args, logFile, reportFile, progress })
     const totals = { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0 };
     let step = null; // the open model step: its span, text parts and first tool start
     let last = null; // the newest step, open or ended
+    let missingTokens = false; // a step ended without its token counts
     let idleSince = new Date();
     let sessionId = null;
     let toolCount = 0;
@@ -876,7 +877,7 @@ function opencodePass({ parent, passName, args, logFile, reportFile, progress })
     const onTool = (part, at) => {
       if (!step) openStep();
       const state = part.state || {};
-      const time = part.time || {};
+      const time = state.time || {};
       const from = typeof time.start === "number" ? new Date(time.start) : at;
       const to = typeof time.end === "number" ? new Date(time.end) : at;
       if (!step.firstTool || from < step.firstTool) step.firstTool = from;
@@ -937,13 +938,15 @@ function opencodePass({ parent, passName, args, logFile, reportFile, progress })
       else if (ev.type === "step_finish") {
         if (!step) openStep();
         step.reason = part.reason || "unknown";
-        const u = opencodeUsage(part.tokens);
-        for (const k of Object.keys(totals)) totals[k] += u[k];
-        step.span.setAttribute("gen_ai.usage.input_tokens", u.input_tokens);
-        step.span.setAttribute("gen_ai.usage.cache_read.input_tokens", u.cached_input_tokens);
-        step.span.setAttribute("gen_ai.usage.output_tokens", u.output_tokens);
-        step.span.setAttribute("gen_ai.usage.reasoning.output_tokens", u.reasoning_output_tokens);
-        step.span.setAttribute("gen_ai.usage.total_tokens", u.input_tokens + u.output_tokens);
+        if (Number.isFinite(part.tokens?.input) && Number.isFinite(part.tokens?.output)) {
+          const u = opencodeUsage(part.tokens);
+          for (const k of Object.keys(totals)) totals[k] += u[k];
+          step.span.setAttribute("gen_ai.usage.input_tokens", u.input_tokens);
+          step.span.setAttribute("gen_ai.usage.cache_read.input_tokens", u.cached_input_tokens);
+          step.span.setAttribute("gen_ai.usage.output_tokens", u.output_tokens);
+          step.span.setAttribute("gen_ai.usage.reasoning.output_tokens", u.reasoning_output_tokens);
+          step.span.setAttribute("gen_ai.usage.total_tokens", u.input_tokens + u.output_tokens);
+        } else missingTokens = true;
         closeStep(at);
       } else if (ev.type === "error") eventError = "opencode reported an error";
     });
@@ -962,7 +965,8 @@ function opencodePass({ parent, passName, args, logFile, reportFile, progress })
       if (settled) return;
       settled = true;
       if (stopping) return;
-      const usageComplete = Boolean(last) && last.reason !== null;
+      const finished = Boolean(last) && last.reason !== null;
+      const usageComplete = finished && !missingTokens;
       closeStep(new Date());
       if (!usageComplete) parent.setAttribute("review.usage_incomplete", true);
       // The report is the text of the last step.
@@ -981,7 +985,9 @@ function opencodePass({ parent, passName, args, logFile, reportFile, progress })
       else if (code !== 0) error = `opencode exit ${code}`;
       else if (eventError) error = eventError;
       else if (!report.trim()) error = "opencode wrote no report";
-      else if (usageComplete && last.reason !== "stop") error = `opencode stopped early (${red(last.reason)})`;
+      // Text beside a tool call is a progress note, not the final answer.
+      else if (!finished && last.firstTool) error = "opencode stopped before its final answer";
+      else if (finished && last.reason !== "stop") error = `opencode stopped early (${red(last.reason)})`;
       const usage = { ...totals, complete: usageComplete };
       log.end(() => resolve({ code, threadId: sessionId, usage, toolCount, report, costUsd: null, error: error || log.error }));
     }
