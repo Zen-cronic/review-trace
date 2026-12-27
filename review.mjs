@@ -20,6 +20,7 @@ const { values: opt } = parseArgs({
   options: {
     engine: { type: "string", default: "codex" }, // codex | claude | opencode
     arm: { type: "string" }, // plain | oneprompt | sibling; only sibling runs pass 2
+    passes: { type: "string" }, // sibling only: how many passes in all, default 2
     run: { type: "string" },
     target: { type: "string" }, // checkout to review (cwd for the reviewer)
     brief: { type: "string" }, // pass-1 prompt file
@@ -36,6 +37,8 @@ for (const k of ["arm", "run", "target", "brief", "out"]) {
 const DEFAULT_MODEL = { codex: "gpt-6.3-astra", claude: "claude-opus-5-5", opencode: "opencode/deepseek-v4.1-flash-free" };
 if (!Object.hasOwn(DEFAULT_MODEL, opt.engine)) throw new Error(`--engine must be codex, claude or opencode, got ${opt.engine}`);
 if (opt.engine === "opencode" && opt.arm === "sibling") throw new Error("--engine opencode runs one pass only; use --arm plain or oneprompt");
+if (opt.passes !== undefined && !(opt.arm === "sibling" && /^[2-9]$/.test(opt.passes))) throw new Error("--passes takes a whole number from 2 to 9, with --arm sibling");
+const PASSES = opt.arm === "sibling" ? Number(opt.passes ?? 2) : 1;
 
 const ENGINE = opt.engine;
 // One absolute output folder, so the runner and a reviewer started in the
@@ -1083,8 +1086,11 @@ const passSummary = (p, withThread) =>
     error: p.error,
   };
 
-const writeSummary = (traceId, pass1, pass2, extra = {}) =>
-  writeFileSync(join(OUT, "summary.json"), JSON.stringify({ arm: opt.arm, run: opt.run, engine: ENGINE, traceId, ...extra, pass1, pass2 }, null, 2));
+// Every pass that ended, in order. Only pass 1 lists its session id.
+const passSummaries = () => Object.fromEntries(Object.entries(passResults).map(([key, p]) => [key, passSummary(p, key === "pass1")]));
+
+const writeSummary = (traceId, passes, extra = {}) =>
+  writeFileSync(join(OUT, "summary.json"), JSON.stringify({ arm: opt.arm, run: opt.run, engine: ENGINE, traceId, ...extra, ...passes }, null, 2));
 
 // After a stop signal, once the reviewer has exited (its pipes are not
 // waited for, and are closed here): every span still open (tool and chat spans
@@ -1134,14 +1140,14 @@ async function finishInterrupted(sig, reviewer, stopStart, logsClosed) {
       error: `interrupted by ${sig}`,
       interrupted: sig,
     };
-    const pass1 = live?.n === 1 ? cut : passSummary(passResults.pass1, true);
-    const pass2 = live?.n === 2 ? cut : passSummary(passResults.pass2, false);
+    const passes = passSummaries();
+    if (live) passes[`pass${live.n}`] = cut;
     let traceId = null;
     try {
       traceId = runSpan ? runSpan.spanContext().traceId : null;
     } catch {}
     try {
-      writeSummary(traceId, pass1, pass2, { interrupted: sig });
+      writeSummary(traceId, passes, { interrupted: sig });
     } catch (e) {
       console.error(`summary.json cannot be written (${e.code || "error"})`);
     }
@@ -1175,24 +1181,29 @@ const result = await Sentry.startSpan(
     );
     passResults.pass1 = p1;
     if (stopping) return halted();
-    const out = { pass1: p1 };
+    const out = {};
     // A failed pass 1 never starts pass 2, whatever its text says.
     const serious = p1.error ? 0 : seriousFindings(p1.report);
     root.setAttribute("review.pass1_serious", serious);
-    if (opt.arm === "sibling" && !p1.error && serious > 0 && p1.threadId) {
-      const p2 = await agentSpan("sibling_search", SIBLING_PROMPT, async (span) => {
-        span.setAttribute("sibling.findings_in", serious);
-        const r = await runPass({ parent: span, passName: "sibling_search", prompt: SIBLING_PROMPT, resumeId: p1.threadId, n: 2 });
-        // The run keeps pass 1's conversation id; pass 2's own id is kept here.
-        if (r.threadId) span.setAttribute("review.pass2_session_id", red(r.threadId));
+    // Each later pass resumes the session and repeats the search over the newest report.
+    let prev = p1;
+    for (let n = 2; n <= PASSES; n++) {
+      const found = prev.error ? 0 : seriousFindings(prev.report);
+      const resumeId = prev.threadId || p1.threadId;
+      if (found === 0 || !resumeId) break;
+      prev = await agentSpan("sibling_search", SIBLING_PROMPT, async (span) => {
+        span.setAttribute("review.pass", n);
+        span.setAttribute("sibling.findings_in", found);
+        const r = await runPass({ parent: span, passName: "sibling_search", prompt: SIBLING_PROMPT, resumeId, n });
+        // The run keeps pass 1's conversation id; a later pass's own id is kept here.
+        if (r.threadId) span.setAttribute(`review.pass${n}_session_id`, red(r.threadId));
         return r;
       });
-      passResults.pass2 = p2;
+      passResults[`pass${n}`] = prev;
       if (stopping) return halted();
-      out.pass2 = p2;
-      root.setAttribute("sibling.sites_checked", (p2.report.match(/siblings?:/gi) || []).length);
+      root.setAttribute("sibling.sites_checked", (prev.report.match(/siblings?:/gi) || []).length);
     }
-    out.failed = [out.pass1, out.pass2].some((p) => p && p.error);
+    out.failed = Object.values(passResults).some((p) => p.error);
     if (out.failed) root.setStatus({ code: 2, message: "a pass failed" });
     out.traceId = root.spanContext().traceId;
     liveSpans.delete(root);
@@ -1202,11 +1213,11 @@ const result = await Sentry.startSpan(
 
 if (stopping) await halted();
 finished = true;
-writeSummary(result.traceId, passSummary(result.pass1, true), passSummary(result.pass2, false));
+writeSummary(result.traceId, passSummaries());
 await Sentry.flush(10000);
 if (result.failed) {
-  for (const [name, p] of [["pass 1", result.pass1], ["pass 2", result.pass2]]) {
-    if (p?.error) console.error(`${name} failed: ${red(p.error)}`);
+  for (const [key, p] of Object.entries(passResults)) {
+    if (p.error) console.error(`${key.replace("pass", "pass ")} failed: ${red(p.error)}`);
   }
   console.log(`failed ${opt.arm} ${opt.run} trace ${result.traceId}`);
   process.exitCode = 1;

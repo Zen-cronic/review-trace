@@ -1,0 +1,116 @@
+// More than two passes, with a fake codex binary and a local stand-in for Sentry.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import http from "node:http";
+import zlib from "node:zlib";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const finding = (n) => Array.from({ length: n }, (_, i) => `- severity: P1\n  file: a.mjs:${i + 1}\n  what: bug ${i + 1}\n`).join("");
+
+// reports[i] is what the fake writes on call i; an Error there makes the call exit 1.
+async function run(reports, extra = [], { signalOn = null } = {}) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rt-passes-")));
+  const p = (...n) => path.join(dir, ...n);
+  fs.mkdirSync(p("app"));
+  fs.writeFileSync(p("brief.txt"), "Review it.");
+  fs.writeFileSync(p("reports.json"), JSON.stringify(reports));
+  fs.writeFileSync(p("fake.mjs"), `#!${process.execPath}
+import fs from "node:fs";
+const argv = process.argv.slice(2);
+const calls = fs.existsSync(${JSON.stringify(p("calls.json"))}) ? JSON.parse(fs.readFileSync(${JSON.stringify(p("calls.json"))}, "utf8")) : [];
+const report = JSON.parse(fs.readFileSync(${JSON.stringify(p("reports.json"))}, "utf8"))[calls.length];
+calls.push(argv);
+fs.writeFileSync(${JSON.stringify(p("calls.json"))}, JSON.stringify(calls));
+const say = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+say({ type: "thread.started", thread_id: "thread-" + calls.length });
+say({ type: "turn.started" });
+if (calls.length === ${JSON.stringify(signalOn)}) { process.kill(process.ppid, "SIGTERM"); setTimeout(() => {}, 20000); }
+else {
+  if (report === null) process.exit(1);
+  fs.writeFileSync(argv[argv.indexOf("-o") + 1], report);
+  say({ type: "item.completed", item: { id: "m", type: "agent_message", text: report } });
+  say({ type: "turn.completed", usage: { input_tokens: 100 * calls.length, cached_input_tokens: 0, output_tokens: 10 } });
+}
+`, { mode: 0o755 });
+  const bodies = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c)).on("end", () => {
+      const b = Buffer.concat(chunks);
+      bodies.push((req.headers["content-encoding"] === "gzip" ? zlib.gunzipSync(b) : b).toString());
+      res.end("{}");
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const child = spawn(process.execPath, ["review.mjs", "--arm", "sibling", "--run", "t", "--target", p("app"), "--brief", p("brief.txt"), "--out", p("out"), ...extra], {
+    cwd: ROOT,
+    env: { PATH: process.env.PATH, HOME: dir, CODEX_BIN: p("fake.mjs"), SENTRY_DSN: `http://k@127.0.0.1:${server.address().port}/1` },
+  });
+  let stderr = "";
+  child.stderr.on("data", (d) => (stderr += d));
+  child.stdout.resume();
+  const code = await new Promise((r) => child.on("close", r));
+  server.closeAllConnections();
+  server.close();
+  const json = (f) => (fs.existsSync(p(f)) ? JSON.parse(fs.readFileSync(p(f), "utf8")) : null);
+  const result = { code, stderr, sent: bodies.join("\n"), calls: json("calls.json") ?? [], summary: json("out/summary.json"), files: fs.existsSync(p("out")) ? fs.readdirSync(p("out")).sort() : [] };
+  fs.rmSync(dir, { recursive: true, force: true });
+  return result;
+}
+
+test("without --passes the sibling arm still runs two passes", async () => {
+  const r = await run([finding(1), finding(2), finding(3)]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.calls.length, 2);
+  assert.ok(!("pass3" in r.summary));
+});
+
+test("--passes 4 resumes the session with the same prompt each time and keeps every report", async () => {
+  const r = await run([finding(1), finding(2), finding(3), finding(4)], ["--passes", "4"]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.calls.length, 4);
+  for (const [i, argv] of r.calls.slice(1).entries()) {
+    assert.deepEqual(argv.slice(0, 3), ["exec", "resume", `thread-${i + 1}`]);
+    assert.equal(argv.at(-1), r.calls[1].at(-1));
+  }
+  for (const n of [1, 2, 3, 4]) {
+    assert.equal(r.summary[`pass${n}`].serious, n);
+    assert.equal(r.summary[`pass${n}`].usage.input_tokens, 100 * n);
+    assert.ok(r.files.includes(`pass${n}.md`) && r.files.includes(`pass${n}.jsonl`));
+  }
+  assert.ok(r.sent.includes("review.pass"), "the pass number is not on the spans");
+});
+
+test("a failed pass or one with nothing serious stops the run there", async () => {
+  const failed = await run([finding(1), null, finding(3)], ["--passes", "4"]);
+  assert.equal(failed.code, 1);
+  assert.equal(failed.calls.length, 2);
+  assert.ok(failed.summary.pass2.error);
+  assert.match(failed.stderr, /pass 2 failed/);
+  const quiet = await run([finding(1), "No findings.", finding(3)], ["--passes", "4"]);
+  assert.equal(quiet.code, 0, quiet.stderr);
+  assert.equal(quiet.calls.length, 2);
+});
+
+test("a stop signal during pass 3 keeps passes 1 and 2 and marks pass 3", async () => {
+  const r = await run([finding(1), finding(2), finding(3)], ["--passes", "4"], { signalOn: 3 });
+  assert.notEqual(r.code, 0);
+  assert.equal(r.summary.interrupted, "SIGTERM");
+  assert.equal(r.summary.pass1.serious, 1);
+  assert.equal(r.summary.pass2.serious, 2);
+  assert.equal(r.summary.pass3.interrupted, "SIGTERM");
+});
+
+test("--passes takes a whole number from 2 to 9, and only with the sibling arm", async () => {
+  for (const extra of [["--passes", "1"], ["--passes", "10"], ["--passes", "2.5"], ["--passes", "x"], ["--passes", "3", "--arm", "plain"]]) {
+    const r = await run([finding(1)], extra);
+    assert.notEqual(r.code, 0, extra.join(" "));
+    assert.equal(r.calls.length, 0);
+    assert.match(r.stderr, /--passes/);
+  }
+});

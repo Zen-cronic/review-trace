@@ -15,6 +15,7 @@ npm run review -- --arm plain --run plain-1 \
 | `--brief` | Yes | The file that holds your review prompt. |
 | `--out` | Yes | The folder for reports and logs. It is created if missing. |
 | `--engine` | No | `codex` (default), `claude` or `opencode`. OpenCode runs one pass only, so it refuses `--arm sibling`. |
+| `--passes` | No | With `--arm sibling`: how many passes in all, 2 (default) to 9. Each one repeats the same search in the same session. |
 | `--model` | No | Default `gpt-6.3-astra` for Codex, `claude-opus-5-5` for Claude Code, `opencode/deepseek-v4.1-flash-free` for OpenCode. |
 | `--effort` | No | Codex reasoning effort, default `high`. Claude Code and OpenCode ignore it. |
 | `--read-dir` | No | An extra folder Claude Code may read, such as a spec folder. Repeatable. |
@@ -67,7 +68,7 @@ cat review-prompt.txt briefs/one-prompt-addon.txt > review-prompt-oneprompt.txt
 
 The `--out` folder gets:
 
-- `pass1.md`: the report, plus `pass2.md` if a second pass ran.
+- `pass1.md`: the report, plus `pass2.md` and so on for each later pass.
 - `pass1.jsonl`: the event log, plus `pass2.jsonl`.
 - `summary.json`: the engine, trace id, tokens, serious findings and any error.
 
