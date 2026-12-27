@@ -132,6 +132,17 @@ test("a step that ends without token counts keeps the report and marks the usage
   }
 });
 
+test("a step replaced before it ended, or a partial count, marks the usage incomplete and keeps the known counts", async () => {
+  const replaced = await run([...steps.slice(0, 3), ...steps.slice(4), finish]);
+  assert.equal(replaced.code, 0, replaced.stderr);
+  assert.equal(replaced.summary.pass1.usage.complete, false);
+  assert.equal(replaced.summary.pass1.usage.input_tokens, 120);
+  const partial = await run([steps[4], steps[5], { ...finish, part: { reason: "stop", tokens: { input: 22 } } }]);
+  assert.equal(partial.code, 0, partial.stderr);
+  assert.equal(partial.summary.pass1.usage.complete, false);
+  assert.equal(partial.summary.pass1.usage.input_tokens, 22);
+});
+
 test("a failed start, an unwritable log and an unwritable report fail the run", async () => {
   const results = await Promise.all([{ missingBin: true }, { blocked: "pass1.jsonl" }, { blocked: "pass1.md" }].map((o) => run([...steps, finish], o)));
   for (const [i, r] of results.entries()) {

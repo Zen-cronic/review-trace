@@ -929,6 +929,7 @@ function opencodePass({ parent, passName, args, logFile, reportFile, progress })
       }
       const part = ev.part || {};
       if (ev.type === "step_start") {
+        if (step) missingTokens = true; // the open step never reported its end
         closeStep(at);
         openStep();
       } else if (ev.type === "text") {
@@ -938,15 +939,20 @@ function opencodePass({ parent, passName, args, logFile, reportFile, progress })
       else if (ev.type === "step_finish") {
         if (!step) openStep();
         step.reason = part.reason || "unknown";
-        if (Number.isFinite(part.tokens?.input) && Number.isFinite(part.tokens?.output)) {
-          const u = opencodeUsage(part.tokens);
-          for (const k of Object.keys(totals)) totals[k] += u[k];
+        const known = { input: Number.isFinite(part.tokens?.input), output: Number.isFinite(part.tokens?.output) };
+        if (!known.input || !known.output) missingTokens = true;
+        const u = opencodeUsage(part.tokens);
+        for (const k of Object.keys(totals)) totals[k] += u[k];
+        // A count OpenCode left out stays off the span, so it never reads as zero.
+        if (known.input) {
           step.span.setAttribute("gen_ai.usage.input_tokens", u.input_tokens);
           step.span.setAttribute("gen_ai.usage.cache_read.input_tokens", u.cached_input_tokens);
+        }
+        if (known.output) {
           step.span.setAttribute("gen_ai.usage.output_tokens", u.output_tokens);
           step.span.setAttribute("gen_ai.usage.reasoning.output_tokens", u.reasoning_output_tokens);
-          step.span.setAttribute("gen_ai.usage.total_tokens", u.input_tokens + u.output_tokens);
-        } else missingTokens = true;
+        }
+        if (known.input && known.output) step.span.setAttribute("gen_ai.usage.total_tokens", u.input_tokens + u.output_tokens);
         closeStep(at);
       } else if (ev.type === "error") eventError = "opencode reported an error";
     });
