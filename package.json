@@ -1,7 +1,7 @@
 {
   "name": "review-trace",
   "version": "1.0.0",
-  "description": "Code reviewer that runs on Codex CLI or Claude Code, with every run traced in Sentry",
+  "description": "Have an agent review your code with the Codex CLI, Claude Code or OpenCode, then see its steps, time and tokens in Sentry",
   "scripts": {
     "review": "node --env-file=.env review.mjs",
     "check": "node --check review.mjs",

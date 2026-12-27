@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="review-trace logo: a fare meter printing a paper strip">
+  <rect width="64" height="64" rx="12" fill="#FFD21F"/>
+  <g transform="translate(8 9)">
+    <path fill="#191B1B" d="M4 40h7v4H4Zm19 0h7v4h-7Z"/>
+    <path fill="#191B1B" d="M32 13h16v22H32Z"/>
+    <path fill="#FAFAF5" d="M34 15h5v18h-5Z"/>
+    <path fill="#005A66" d="M39 15h7v18h-7Z"/>
+    <path fill="#F7668B" stroke="#191B1B" stroke-width="2" d="M1 14q0-8 8-8h16q8 0 8 8v22q0 4-4 4H5q-4 0-4-4Z"/>
+    <rect x="4" y="11" width="26" height="25" rx="3" fill="#191B1B"/>
+    <path fill="none" stroke="#FFD21F" stroke-width="4" d="M22.5 19.5c-1-2.300-3-3-5.500-3-3 0-5.300 1.200-5.300 3.700 0 5 10.900 2.200 10.900 7 0 2.400-2.400 3.600-5.500 3.600-3 0-5.200-1-6-3.200M17 13v21"/>
+  </g>
+</svg>
