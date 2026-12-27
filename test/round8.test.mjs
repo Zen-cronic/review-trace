@@ -437,12 +437,22 @@ test("J1: with a real clock, a try that ends 1 ms before waitMs is not followed 
   const waitMs = 150;
   // A deadline kept in whole milliseconds can sit up to 1 ms before ours, so
   // one round can miss a late try; five rounds make a miss very unlikely.
+  // On a busy machine the held call itself can wake up past waitMs. That round
+  // says nothing about a second try, so it is run again.
+  let overran = 0;
   for (let round = 1; round <= 5; round += 1) {
     const dir = guardedLockDir();
     const { outcome, killed, stderr } = lockInChild({ dir, pid: livePid(), waitMs, stallGuardUntil: waitMs - 1 });
     assert.equal(killed, false, `round ${round}: acquireLock did not return within 5 s with waitMs ${waitMs}`);
     assert.ok(outcome, `round ${round}: the child printed no outcome: ${stderr}`);
     assert.notEqual(outcome.result, "handle", `round ${round}: acquireLock got the lock past a guard it did not create`);
+    const held = lockCalls(outcome).find((c) => c.p.endsWith(`/${GUARD}`));
+    if (held && held.t > waitMs) {
+      overran += 1;
+      assert.ok(overran <= 40, "the machine is too busy for this test: the held call woke up late 40 times");
+      round -= 1;
+      continue;
+    }
     // The stalled try has 1 ms left to finish its own calls. Any sleep after
     // it ends at or past the deadline, so a lock or guard call later than
     // waitMs (counted from just before acquireLock was called) is a try that
