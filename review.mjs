@@ -12,7 +12,7 @@ import { createInterface } from "node:readline";
 import { join, normalize as normalizePath, resolve as resolvePath } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { parseArgs } from "node:util";
-import { codexArgs, claudeArgs, opencodeArgs, opencodeUsage, reviewerEnv, claudeUsage, redact, redactArgs, resultText, seriousFindings, spanAttributes } from "./lib/engine.mjs";
+import { codexArgs, claudeArgs, passUsage, opencodeArgs, opencodeUsage, reviewerEnv, claudeUsage, redact, redactArgs, resultText, seriousFindings, spanAttributes } from "./lib/engine.mjs";
 import { createEventLog } from "./lib/event-log.mjs";
 import { acquireLock } from "./lib/lock.mjs";
 
@@ -413,7 +413,7 @@ function startChild(bin, args, options, label) {
 }
 
 // Run one Codex pass and mirror its event stream into spans under parent.
-function codexPass({ parent, passName, args, prompt, logFile, reportFile, progress }) {
+function codexPass({ parent, passName, args, prompt, logFile, reportFile, progress, usageBefore }) {
   return new Promise((resolve) => {
     // Success needs a report written by this run, so an old one goes first.
     try {
@@ -546,8 +546,9 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile, progre
       if (stopping) return;
       // Codex reports tokens per turn, not per request, so they go on the last model span.
       const target = chat || lastChat;
-      if (target && lastUsage) {
-        const u = lastUsage;
+      const usage = passUsage(lastUsage, usageBefore);
+      if (target && usage) {
+        const u = usage;
         target.setAttribute("gen_ai.usage.input_tokens", u.input_tokens);
         target.setAttribute("gen_ai.usage.cache_read.input_tokens", u.cached_input_tokens || 0);
         target.setAttribute("gen_ai.usage.output_tokens", u.output_tokens);
@@ -572,7 +573,7 @@ function codexPass({ parent, passName, args, prompt, logFile, reportFile, progre
       else if (code !== 0) error = `codex exit ${code}`;
       else if (!report.trim()) error = "codex wrote no report";
       else if (stale) error = "codex report is older than this pass";
-      log.end(() => resolve({ code, threadId, usage: lastUsage, toolCount, report, costUsd: null, error: error || log.error }));
+      log.end(() => resolve({ code, threadId, usage, sessionUsage: lastUsage, toolCount, report, costUsd: null, error: error || log.error }));
     }
   });
 }
@@ -1055,7 +1056,7 @@ let runSpan = null;
 let finished = false;
 
 // Run one pass with the chosen engine. Prompts and report files are the same for both.
-function runPass({ parent, passName, prompt, resumeId, n }) {
+function runPass({ parent, passName, prompt, resumeId, usageBefore, n }) {
   const files = { logFile: join(OUT, `pass${n}.jsonl`), reportFile: join(OUT, `pass${n}.md`) };
   const progress = { n, threadId: null, toolCount: 0 };
   currentPass = progress;
@@ -1071,6 +1072,7 @@ function runPass({ parent, passName, prompt, resumeId, n }) {
     prompt,
     progress,
     args: codexArgs({ target: opt.target, model: MODEL, effort: opt.effort, resumeId }),
+    usageBefore,
     ...files,
   });
 }
@@ -1190,11 +1192,12 @@ const result = await Sentry.startSpan(
     for (let n = 2; n <= PASSES; n++) {
       const found = prev.error ? 0 : seriousFindings(prev.report);
       const resumeId = prev.threadId || p1.threadId;
+      const usageBefore = prev.sessionUsage;
       if (found === 0 || !resumeId) break;
       prev = await agentSpan("sibling_search", SIBLING_PROMPT, async (span) => {
         span.setAttribute("review.pass", n);
         span.setAttribute("sibling.findings_in", found);
-        const r = await runPass({ parent: span, passName: "sibling_search", prompt: SIBLING_PROMPT, resumeId, n });
+        const r = await runPass({ parent: span, passName: "sibling_search", prompt: SIBLING_PROMPT, resumeId, usageBefore, n });
         // The run keeps pass 1's conversation id; a later pass's own id is kept here.
         if (r.threadId) span.setAttribute(`review.pass${n}_session_id`, red(r.threadId));
         return r;

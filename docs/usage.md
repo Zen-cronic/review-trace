@@ -81,7 +81,7 @@ Ctrl-C stops the agent and marks the run as interrupted in Sentry and in `summar
 ## Reading the numbers
 
 - **Tokens** include cached input. Codex's own "tokens used" line is a different, smaller figure.
-- **Codex** reports tokens once per pass, so they sit on the pass's last model step. **Claude Code** reports them for each response, and **OpenCode** for each model step. If OpenCode exits without its last count, `summary.json` says `"complete": false`.
+- **Codex** reports tokens once per pass, so they sit on the pass's last model step. A resumed session reports its running total, and the script takes the earlier passes off, so each pass shows only its own tokens. **Claude Code** reports them for each response, and **OpenCode** for each model step. If OpenCode exits without its last count, `summary.json` says `"complete": false`.
 - **Cost** in Sentry is an estimate from the model name and token counts. Claude Code also reports its own estimate, saved as `cost_usd`.
 
 Last checked on macOS with Codex CLI 0.179.0, Claude Code 2.1.354 and OpenCode 2.5.1. Newer versions may change their flags or event formats.

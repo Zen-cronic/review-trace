@@ -34,7 +34,7 @@ else {
   if (report === null) process.exit(1);
   fs.writeFileSync(argv[argv.indexOf("-o") + 1], report);
   say({ type: "item.completed", item: { id: "m", type: "agent_message", text: report } });
-  say({ type: "turn.completed", usage: { input_tokens: 100 * calls.length, cached_input_tokens: 0, output_tokens: 10 } });
+  say({ type: "turn.completed", usage: { input_tokens: 100 * calls.length, cached_input_tokens: 0, output_tokens: 10 * calls.length } });
 }
 `, { mode: 0o755 });
   const bodies = [];
@@ -80,7 +80,9 @@ test("--passes 4 resumes the session with the same prompt each time and keeps ev
   }
   for (const n of [1, 2, 3, 4]) {
     assert.equal(r.summary[`pass${n}`].serious, n);
-    assert.equal(r.summary[`pass${n}`].usage.input_tokens, 100 * n);
+    // Codex reports the session total so far, so each pass is that minus the passes before it.
+    assert.equal(r.summary[`pass${n}`].usage.input_tokens, 100);
+    assert.equal(r.summary[`pass${n}`].usage.output_tokens, 10);
     assert.ok(r.files.includes(`pass${n}.md`) && r.files.includes(`pass${n}.jsonl`));
   }
   assert.ok(r.sent.includes("review.pass"), "the pass number is not on the spans");
